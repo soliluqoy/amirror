@@ -2,33 +2,44 @@
   "hooks": {
     "SessionStart": [
       {
-        "matcher": ".*",
         "hooks": [
           {
             "type": "command",
-            "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js SessionStart"
+            "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js SessionStart",
+            "timeout": 5
           }
         ]
       }
     ],
     "PreToolUse": [
       {
-        "matcher": ".*",
         "hooks": [
           {
             "type": "command",
-            "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js PreToolUse"
+            "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js PreToolUse",
+            "timeout": 5
           }
         ]
       }
     ],
     "PostToolUse": [
       {
-        "matcher": ".*",
         "hooks": [
           {
             "type": "command",
-            "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js PostToolUse"
+            "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js Stop",
+            "timeout": 5
           }
         ]
       }

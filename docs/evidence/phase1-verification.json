@@ -1,17 +1,21 @@
 {
-  "timestamp": "2026-12-24T19:15:42.573Z",
+  "timestamp": "2026-12-24T20:39:18.075Z",
   "platform": "win32",
   "nodeVersion": "v24.22.3",
-  "pipePath": "\\\\.\\pipe\\vcr-phase1-test-17c6c87e",
+  "pipePath": "\\\\.\\pipe\\vcr-phase1-test-150f7459",
   "checks": {
     "localServiceNamedPipe": {
       "ok": true,
-      "pipePath": "\\\\.\\pipe\\vcr-phase1-test-17c6c87e",
-      "bridgeUrl": "http://127.0.0.1:56183/bridge/event"
+      "pipePath": "\\\\.\\pipe\\vcr-phase1-test-150f7459",
+      "bridgeUrl": "http://127.0.0.1:51261/bridge/event"
     },
     "mcpAndHooks": {
       "ok": true,
       "toolNames": [
+        "vcr_capture",
+        "vcr_timeline",
+        "vcr_pause",
+        "vcr_compare",
         "vcr_open_panel",
         "vcr_status",
         "vcr_record_hook",
@@ -22,11 +26,11 @@
         "ui://vcr/panel.html"
       ],
       "panelMimeType": "text/html;profile=mcp-app",
-      "panelHtmlBytes": 1259446,
+      "panelHtmlBytes": 238905,
       "panelContainsReactRoot": true,
       "panelOnlyMetaSeparated": true,
       "hooksRecordedBeforePanelOpen": true,
-      "detectedProjectsCount": 3,
+      "detectedProjectsCount": 2,
       "detectedApps": [
         {
           "name": "admin-portal",
@@ -39,14 +43,6 @@
         {
           "name": "non-git-site",
           "framework": "static-html"
-        },
-        {
-          "name": "@vcr/panel-ui",
-          "framework": "spa"
-        },
-        {
-          "name": "@vcr/fixture-checkout",
-          "framework": "node-web"
         }
       ],
       "multiAppDetected": true,
@@ -71,7 +67,7 @@
         "blockedExternalSecretRead": true,
         "blockedProdNetwork": true,
         "cleanedUpProcessesAndPorts": true,
-        "durationMs": 3218,
+        "durationMs": 3202,
         "logs": [
           "exitCode=0",
           "stdout={\"canEditCopy\":true,\"blockedOriginalWrite\":true,\"blockedExternalSecretRead\":true,\"blockedProdNetwork\":true,\"errors\":{\"originalWrite\":\"EPERM\",\"secretRead\":\"EPERM\",\"prodNetwork\":\"ETIMEDOUT\"}}"
@@ -85,7 +81,7 @@
         "blockedExternalSecretRead": true,
         "blockedProdNetwork": true,
         "cleanedUpProcessesAndPorts": true,
-        "durationMs": 6148,
+        "durationMs": 6629,
         "logs": [
           "dockerServer=29.8.2",
           "exitCode=0",

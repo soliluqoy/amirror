@@ -20,6 +20,10 @@
     "start": "node dist/cli.js"
   },
   "dependencies": {
-    "@vcr/contracts": "*"
+    "@vcr/contracts": "*",
+    "@vcr/store": "*",
+    "@vcr/recorder": "*",
+    "@vcr/diff-engine": "*",
+    "playwright": "^1.52.0"
   }
 }

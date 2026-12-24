@@ -428,6 +428,10 @@ export class DurableHistoryStore {
     }));
   }
 
+  checkpointCount(): number {
+    return Number(this.db.prepare("SELECT COUNT(*) AS n FROM checkpoints").get()?.n ?? 0);
+  }
+
   nextCheckpointSeq(projectId: string): number {
     const row = this.db
       .prepare(`SELECT COALESCE(MAX(seq), 0) AS max_seq FROM checkpoints WHERE project_id = ?`)

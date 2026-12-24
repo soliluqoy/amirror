@@ -196,6 +196,18 @@ test("Phase 5: isolated edits (Windows AppContainer + Docker), partial acceptanc
     });
     assert.equal(freshProp.verificationPassed, true);
 
+    const preview = path.join(freshProp.previewCopyDir, "src", "checkout.html");
+    const originalPreview = fs.readFileSync(preview);
+    fs.appendFileSync(preview, "unreviewed content");
+    await assert.rejects(() => applyApprovedProposal(store, freshProp, {
+      operationId: "op-modified-preview", approvedPreviewRevision: freshProp.previewRevision,
+    }), UnseenRevisionError);
+    fs.writeFileSync(preview, originalPreview);
+    await assert.rejects(() => buildProposalInIsolation(store, {
+      projectId: "proj_p5", projectRoot: ws, scope: "selected_instance",
+      editUnits: [{...editUnits[0], relPath: "../outside.html"}],
+    }), /existing project file/);
+
     // 8. Simulate interrupted apply -> journal rolls back cleanly!
     const preCrashInv = inventoryWorkspace(ws);
     await assert.rejects(() =>

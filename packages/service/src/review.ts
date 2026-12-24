@@ -1,0 +1,895 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { AppRecord, CheckpointRecord, ElementNode, PrivacyRule } from "@vcr/contracts";
+import { DurableHistoryStore, type FileManifestEntry, type SnapshotManifest } from "@vcr/store";
+import { captureStablePageCheckpoint, RESPONSIVE_PRESETS } from "@vcr/recorder";
+import { compareCheckpoints } from "@vcr/diff-engine";
+import { chromium, type Cookie } from "playwright";
+import { discoverWorkspace } from "./discovery.js";
+
+type Target = { workspacePath: string; url: string; viewport: string };
+type Monitor = Target & {
+  sessionId: string;
+  running?: Promise<void>;
+  queued?: boolean;
+  error?: string;
+  watcher?: fs.FSWatcher;
+  timer?: NodeJS.Timeout;
+};
+
+export interface DiffLine {
+  kind: "context" | "add" | "del";
+  text: string;
+}
+
+export interface DiffHunk {
+  oldStart: number;
+  newStart: number;
+  lines: DiffLine[];
+}
+
+export interface FileDiffSummary {
+  file: string;
+  status: "modified" | "added" | "removed";
+  added: number;
+  removed: number;
+  hunks: DiffHunk[];
+  truncated?: boolean;
+}
+
+const SOURCE_EXT = /\.(?:[cm]?[jt]sx?|css|scss|less|html?|vue|svelte|astro|json)$/i;
+const SKIP_DIRS = new Set([
+  ".git",
+  ".vcr-tmp",
+  "node_modules",
+  "dist",
+  "build",
+  ".next",
+  "out",
+  "coverage",
+  ".cache",
+  "vendor",
+]);
+const SKIP_FILES =
+  /(^|\/)(?:\.env(?:\.|$)|package-lock\.json$|pnpm-lock\.yaml$|yarn\.lock$|__vcr_live\.html$|.*\.(?:db|db-wal|db-shm|sqlite|sqlite3|pem|key|p12|pfx|jks)$)/i;
+
+export function localUrl(input: unknown): URL {
+  const url = new URL(String(input));
+  if (
+    url.protocol !== "http:" ||
+    !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error("Use a local HTTP development URL without credentials, query or fragment.");
+  }
+  return url;
+}
+
+function rootOf(input: unknown) {
+  if (typeof input !== "string" || !path.isAbsolute(input) || /^[\\/]{2}/.test(input))
+    throw new Error("Provide an absolute local workspace path.");
+  const root = fs.realpathSync(input);
+  if (!fs.statSync(root).isDirectory() || root === path.parse(root).root)
+    throw new Error("Choose a project directory.");
+  return root;
+}
+
+function key(root: string) {
+  return process.platform === "win32" ? root.toLowerCase() : root;
+}
+
+function collectSourceFiles(root: string): Map<string, { buf: Buffer; mtimeMs: number }> {
+  const files = new Map<string, { buf: Buffer; mtimeMs: number }>();
+  let totalBytes = 0;
+  function walk(dir: string, relBase: string, depth: number) {
+    if (depth > 5 || totalBytes > 8_000_000) return;
+    let items: fs.Dirent[];
+    try {
+      items = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      if (item.isSymbolicLink()) continue;
+      const name = item.name;
+      if (item.isDirectory()) {
+        if (SKIP_DIRS.has(name) || name.startsWith(".")) continue;
+        walk(path.join(dir, name), relBase ? `${relBase}/${name}` : name, depth + 1);
+        continue;
+      }
+      if (!item.isFile() || !SOURCE_EXT.test(name)) continue;
+      const rel = relBase ? `${relBase}/${name}` : name;
+      if (SKIP_FILES.test(rel)) continue;
+      const full = path.join(dir, name);
+      try {
+        const stat = fs.lstatSync(full);
+        if (stat.size > 512_000 || stat.nlink !== 1 || fs.realpathSync(full) !== full) continue;
+        const buf = fs.readFileSync(full);
+        if (buf.includes(0)) continue;
+        totalBytes += buf.length;
+        if (totalBytes > 8_000_000) return;
+        files.set(rel, { buf, mtimeMs: stat.mtimeMs });
+      } catch {
+        // skip transient/unreadable files
+      }
+    }
+  }
+  walk(root, "", 0);
+  return files;
+}
+
+function computeFileDiff(file: string, oldText: string | null, newText: string | null): FileDiffSummary {
+  const status: FileDiffSummary["status"] =
+    oldText === null ? "added" : newText === null ? "removed" : "modified";
+  const a = oldText === null ? [] : oldText.replaceAll("\r\n", "\n").split("\n");
+  const b = newText === null ? [] : newText.replaceAll("\r\n", "\n").split("\n");
+
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+  const hunks: DiffHunk[] = [];
+  let added = 0;
+  let removed = 0;
+  let truncated = false;
+
+  // Compact LCS when the changed region is reasonably sized, otherwise direct replace hunk
+  const ops: Array<{ kind: "context" | "add" | "del"; text: string; oldLine: number; newLine: number }> = [];
+  if (midA.length * midB.length <= 160_000) {
+    const m = midA.length;
+    const n = midB.length;
+    const dp = new Int32Array((m + 1) * (n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i * (n + 1) + j] =
+          midA[i] === midB[j]
+            ? dp[(i + 1) * (n + 1) + (j + 1)] + 1
+            : Math.max(dp[(i + 1) * (n + 1) + j], dp[i * (n + 1) + (j + 1)]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        ops.push({ kind: "context", text: midA[i], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+        i++;
+        j++;
+      } else if (dp[(i + 1) * (n + 1) + j] >= dp[i * (n + 1) + (j + 1)]) {
+        ops.push({ kind: "del", text: midA[i], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+        removed++;
+        i++;
+      } else {
+        ops.push({ kind: "add", text: midB[j], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+        added++;
+        j++;
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: "del", text: midA[i], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+      removed++;
+      i++;
+    }
+    while (j < n) {
+      ops.push({ kind: "add", text: midB[j], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+      added++;
+      j++;
+    }
+  } else {
+    for (let i = 0; i < midA.length; i++) {
+      ops.push({ kind: "del", text: midA[i], oldLine: prefix + i + 1, newLine: prefix + 1 });
+      removed++;
+    }
+    for (let j = 0; j < midB.length; j++) {
+      ops.push({ kind: "add", text: midB[j], oldLine: prefix + midA.length + 1, newLine: prefix + j + 1 });
+      added++;
+    }
+  }
+
+  const contextLines = 2;
+  const beforeCtx: DiffLine[] = [];
+  for (let k = Math.max(0, prefix - contextLines); k < prefix; k++) {
+    beforeCtx.push({ kind: "context", text: a[k] });
+  }
+  const afterCtx: DiffLine[] = [];
+  for (let k = a.length - suffix; k < Math.min(a.length, a.length - suffix + contextLines); k++) {
+    afterCtx.push({ kind: "context", text: a[k] });
+  }
+
+  const allLines: DiffLine[] = [
+    ...beforeCtx,
+    ...ops.map(({ kind, text }) => ({ kind, text })),
+    ...afterCtx,
+  ];
+  const MAX_LINES = 140;
+  const shown = allLines.length > MAX_LINES ? (truncated = true, allLines.slice(0, MAX_LINES)) : allLines;
+  if (shown.length > 0) {
+    hunks.push({
+      oldStart: Math.max(1, prefix - beforeCtx.length + 1),
+      newStart: Math.max(1, prefix - beforeCtx.length + 1),
+      lines: shown,
+    });
+  }
+  return { file, status, added, removed, hunks, ...(truncated ? { truncated: true } : {}) };
+}
+
+export class DesktopReview {
+  readonly store: DurableHistoryStore;
+  private monitors = new Map<string, Monitor>();
+  private jobs = new Set<Promise<unknown>>();
+  private cookies = new Map<string, Cookie>();
+  private keptBaseline = new Map<string, string>();
+  private undoStack = new Map<string, Array<{ manifestHash: string; checkpointId?: string; label: string }>>();
+  private redoStack = new Map<string, Array<{ manifestHash: string; label: string }>>();
+  private lastUndoCheckpoint = new Map<string, string>();
+
+  constructor(private dir: string) {
+    this.store = new DurableHistoryStore(dir);
+  }
+
+  async close() {
+    for (const root of this.monitors.keys()) this.unwatch(root);
+    await Promise.allSettled(this.jobs);
+    this.store.close();
+  }
+
+  private project(root: string) {
+    const { project } = discoverWorkspace(root);
+    return project;
+  }
+
+  private target(root: string, url: URL): AppRecord {
+    const project = this.project(root);
+    const appId =
+      "local_" +
+      crypto
+        .createHash("sha256")
+        .update(key(root) + "\n" + url.origin)
+        .digest("hex")
+        .slice(0, 20);
+    this.store.upsertProject(project);
+    const app: AppRecord = {
+      projectId: project.projectId,
+      appId,
+      name: url.host,
+      rootDir: root,
+      framework: "local",
+      devUrl: url.origin,
+      detectionSource: "manual",
+      active: true,
+    };
+    this.store.upsertApp(app);
+    return app;
+  }
+
+  private history(root: string) {
+    const { projectId } = this.project(root);
+    const ids = new Set(
+      this.store
+        .listApps(projectId)
+        .filter((a) => key(a.rootDir) === key(root))
+        .map((a) => a.appId),
+    );
+    return this.store.listCheckpoints(projectId).filter((cp) => ids.has(cp.appId));
+  }
+
+  private saveSourceSnapshot(root: string): string {
+    const collected = collectSourceFiles(root);
+    const entries: FileManifestEntry[] = [];
+    for (const [relPath, { buf, mtimeMs }] of collected) {
+      const hash = this.store.putBlob(buf, "source");
+      entries.push({ relPath, hash, size: buf.length, mtimeMs });
+    }
+    const manifest: SnapshotManifest = {
+      kind: "source",
+      entries: entries.sort((a, b) => a.relPath.localeCompare(b.relPath)),
+      skippedFiles: [],
+      createdAt: new Date().toISOString(),
+    };
+    return this.store.putManifest(manifest);
+  }
+
+  private loadManifestMap(hash?: string): Map<string, FileManifestEntry> | null {
+    if (!hash || !this.store.cas.has(hash)) return null;
+    try {
+      const manifest = this.store.getManifest(hash);
+      return new Map((manifest.entries ?? []).map((e) => [e.relPath, e]));
+    } catch {
+      return null;
+    }
+  }
+
+  recentProjects() {
+    const byKey = new Map<
+      string,
+      {
+        workspacePath: string;
+        name: string;
+        devUrl?: string;
+        checkpointCount: number;
+        monitoring: boolean;
+        updatedAt: string;
+      }
+    >();
+
+    for (const project of this.store.listProjects()) {
+      const apps = this.store.listApps(project.projectId);
+      const checkpoints = this.store.listCheckpoints(project.projectId);
+      for (const rawPath of project.workspacePaths ?? []) {
+        let resolved: string;
+        try {
+          if (!rawPath || !fs.existsSync(rawPath) || !fs.statSync(rawPath).isDirectory()) continue;
+          resolved = fs.realpathSync(rawPath);
+        } catch {
+          continue;
+        }
+        const k = key(resolved);
+        const monitor = this.monitors.get(k);
+        const matchingApps = apps.filter((a) => {
+          try {
+            return key(fs.realpathSync(a.rootDir)) === k;
+          } catch {
+            return key(a.rootDir) === k;
+          }
+        });
+        const appIds = new Set(matchingApps.map((a) => a.appId));
+        const cpList = checkpoints.filter((cp) => appIds.has(cp.appId));
+        const latestCp = cpList.at(-1);
+        const updatedAt = latestCp?.timestamp || project.updatedAt;
+        const devUrl = monitor?.url || latestCp?.evidence?.url || matchingApps.at(-1)?.devUrl;
+        const existing = byKey.get(k);
+        if (!existing || updatedAt > existing.updatedAt || (monitor && !existing.monitoring)) {
+          byKey.set(k, {
+            workspacePath: resolved,
+            name: path.basename(resolved) || project.displayName,
+            devUrl,
+            checkpointCount: cpList.length,
+            monitoring: !!monitor,
+            updatedAt,
+          });
+        }
+      }
+    }
+
+    for (const [k, monitor] of this.monitors) {
+      if (!byKey.has(k)) {
+        byKey.set(k, {
+          workspacePath: monitor.workspacePath,
+          name: path.basename(monitor.workspacePath) || monitor.workspacePath,
+          devUrl: monitor.url,
+          checkpointCount: this.history(monitor.workspacePath).length,
+          monitoring: true,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+
+    return Array.from(byKey.values()).sort((a, b) => {
+      if (a.monitoring !== b.monitoring) return a.monitoring ? -1 : 1;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
+  }
+
+  list(input: unknown) {
+    const root = rootOf(input);
+    const k = key(root);
+    const monitor = this.monitors.get(k);
+    const redoList = this.redoStack.get(k) ?? [];
+    const undoList = this.undoStack.get(k) ?? [];
+    const checkpoints = this.history(root).map((cp) => ({
+      id: cp.checkpointId,
+      seq: cp.seq,
+      timestamp: cp.timestamp,
+      cause: cp.cause,
+      completeness: cp.completeness,
+      url: cp.evidence?.url,
+      viewport: cp.evidence?.viewport,
+      visual: !!cp.screenshotHash,
+      visualHash: cp.screenshotHash,
+      hasSource: !!cp.sourceManifestHash && this.store.cas.has(cp.sourceManifestHash),
+      sourceHash: cp.sourceManifestHash,
+    }));
+    const latest = checkpoints.findLast((c) => c.visual) ?? checkpoints.at(-1);
+    const previousDistinct = latest?.sourceHash
+      ? checkpoints.findLast((c) => c.id !== latest.id && c.hasSource && c.sourceHash !== latest.sourceHash)
+      : undefined;
+    const isJustUndone = !!latest && this.lastUndoCheckpoint.get(k) === latest.id;
+    const canUndo = undoList.length > 0 || (!isJustUndone && !!previousDistinct);
+
+    return {
+      workspacePath: root,
+      keptCheckpointId: this.keptBaseline.get(k),
+      justUndone: isJustUndone,
+      canUndo,
+      canRedo: redoList.length > 0,
+      redoLabel: redoList.at(-1)?.label,
+      recentProjects: this.recentProjects(),
+      monitoring: monitor && {
+        url: monitor.url,
+        viewport: monitor.viewport,
+        error: monitor.error,
+        busy: !!monitor.running,
+      },
+      checkpoints,
+    };
+  }
+
+  keep(args: Record<string, unknown>) {
+    const root = rootOf(args.workspacePath);
+    const history = this.history(root);
+    const targetId =
+      typeof args.checkpointId === "string" && args.checkpointId
+        ? args.checkpointId
+        : history.at(-1)?.checkpointId;
+    if (!targetId || !history.some((c) => c.checkpointId === targetId)) {
+      throw new Error("Checkpoint unavailable in this workspace.");
+    }
+    const k = key(root);
+    this.keptBaseline.set(k, targetId);
+    this.redoStack.delete(k);
+    this.lastUndoCheckpoint.delete(k);
+    return this.list(root);
+  }
+
+  async restore(args: Record<string, unknown>) {
+    const root = rootOf(args.workspacePath);
+    const k = key(root);
+    const isRedo = args.redo === true;
+    const isSimpleUndo = !isRedo && (args.undo === true || !args.checkpointId);
+    const history = this.history(root);
+
+    const monitor = this.monitors.get(k);
+    const latestWithUrl = history.findLast((c) => c.evidence?.url);
+    const captureTarget: Target | undefined = monitor
+      ? { workspacePath: root, url: monitor.url, viewport: monitor.viewport }
+      : latestWithUrl?.evidence?.url
+        ? {
+            workspacePath: root,
+            url: latestWithUrl.evidence.url,
+            viewport:
+              latestWithUrl.evidence.viewport?.width === 390
+                ? "mobile"
+                : latestWithUrl.evidence.viewport?.width === 768
+                  ? "tablet"
+                  : "desktop",
+          }
+        : undefined;
+
+    const currentManifestHash = this.saveSourceSnapshot(root);
+    const currentMap = this.loadManifestMap(currentManifestHash)!;
+
+    let targetManifestHash: string | undefined;
+    let label = "";
+
+    if (isRedo) {
+      const stack = this.redoStack.get(k) ?? [];
+      const saved = stack.pop();
+      if (!saved) throw new Error("Nothing to redo.");
+      if (stack.length) this.redoStack.set(k, stack);
+      else this.redoStack.delete(k);
+      targetManifestHash = saved.manifestHash;
+      label = saved.label;
+      const uStack = this.undoStack.get(k) ?? [];
+      uStack.push({ manifestHash: currentManifestHash, label: "previous version" });
+      this.undoStack.set(k, uStack.slice(-20));
+    } else if (isSimpleUndo) {
+      const uStack = this.undoStack.get(k) ?? [];
+      while (uStack.length && uStack.at(-1)!.manifestHash === currentManifestHash) {
+        uStack.pop();
+      }
+      const popped = uStack.pop();
+      if (popped) {
+        if (uStack.length) this.undoStack.set(k, uStack);
+        else this.undoStack.delete(k);
+        targetManifestHash = popped.manifestHash;
+        label = popped.label;
+      } else {
+        const prev = history.findLast(
+          (c) =>
+            c.sourceManifestHash &&
+            c.sourceManifestHash !== currentManifestHash &&
+            this.store.cas.has(c.sourceManifestHash),
+        );
+        if (!prev?.sourceManifestHash) {
+          throw new Error("Nothing earlier with saved source files to undo.");
+        }
+        targetManifestHash = prev.sourceManifestHash;
+        label = `#${prev.seq}`;
+      }
+    } else {
+      const cp = history.find((c) => c.checkpointId === args.checkpointId);
+      if (!cp) throw new Error("Checkpoint unavailable in this workspace.");
+      if (!cp.sourceManifestHash || !this.store.cas.has(cp.sourceManifestHash)) {
+        throw new Error(
+          `Checkpoint #${cp.seq} was captured before source snapshots were enabled.`,
+        );
+      }
+      targetManifestHash = cp.sourceManifestHash;
+      label = `#${cp.seq}`;
+    }
+
+    const targetMap = this.loadManifestMap(targetManifestHash);
+    if (!targetMap) throw new Error("Source snapshot is unavailable for this checkpoint.");
+
+    const onlyFiles = Array.isArray(args.files)
+      ? new Set(args.files.filter((f): f is string => typeof f === "string"))
+      : null;
+
+    const rootReal = fs.realpathSync(root);
+    const rootPrefix = rootReal + path.sep;
+    const restoredFiles: string[] = [];
+    const removedFiles: string[] = [];
+
+    const writtenBackups: Array<{ file: string; prev: Buffer | null }> = [];
+    try {
+      for (const [relPath, entry] of targetMap) {
+        if (onlyFiles && !onlyFiles.has(relPath)) continue;
+        if (SKIP_FILES.test(relPath) || !SOURCE_EXT.test(relPath)) continue;
+        const current = currentMap.get(relPath);
+        if (current && current.hash === entry.hash) continue;
+        const full = path.resolve(rootReal, relPath);
+        if (!full.startsWith(rootPrefix)) throw new Error(`Unsafe restore path: ${relPath}`);
+        const prev = fs.existsSync(full) ? fs.readFileSync(full) : null;
+        if (fs.existsSync(full) && (fs.lstatSync(full).isSymbolicLink() || fs.lstatSync(full).nlink !== 1)) {
+          throw new Error(`Refusing to overwrite symlink or hardlink: ${relPath}`);
+        }
+        const nextBuf = this.store.cas.getBuffer(entry.hash);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        const tmp = `${full}.${crypto.randomUUID()}.vcr-tmp`;
+        try {
+          fs.writeFileSync(tmp, nextBuf, { flag: "wx" });
+          fs.renameSync(tmp, full);
+        } finally {
+          fs.rmSync(tmp, { force: true });
+        }
+        writtenBackups.push({ file: full, prev });
+        restoredFiles.push(relPath);
+      }
+
+      for (const [relPath] of currentMap) {
+        if (onlyFiles && !onlyFiles.has(relPath)) continue;
+        if (targetMap.has(relPath) || SKIP_FILES.test(relPath) || !SOURCE_EXT.test(relPath)) continue;
+        const full = path.resolve(rootReal, relPath);
+        if (!full.startsWith(rootPrefix) || !fs.existsSync(full)) continue;
+        if (fs.lstatSync(full).isSymbolicLink() || fs.lstatSync(full).nlink !== 1) continue;
+        const prev = fs.readFileSync(full);
+        fs.unlinkSync(full);
+        writtenBackups.push({ file: full, prev });
+        removedFiles.push(relPath);
+      }
+    } catch (err) {
+      for (const { file, prev } of writtenBackups.reverse()) {
+        try {
+          if (prev === null) fs.rmSync(file, { force: true });
+          else fs.writeFileSync(file, prev);
+        } catch {
+          // best-effort rollback
+        }
+      }
+      throw err;
+    }
+
+    if (!isRedo && (restoredFiles.length > 0 || removedFiles.length > 0)) {
+      const rStack = this.redoStack.get(k) ?? [];
+      rStack.push({ manifestHash: currentManifestHash, label: "Redo" });
+      this.redoStack.set(k, rStack.slice(-20));
+    }
+
+    let restoredCheckpointId: string | undefined;
+    if (captureTarget && (restoredFiles.length > 0 || removedFiles.length > 0)) {
+      await new Promise((r) => setTimeout(r, 300));
+      try {
+        const cp = await this.run(captureTarget, "manual", isRedo ? "redo" : "restore");
+        restoredCheckpointId = cp.checkpointId;
+        if (isRedo) {
+          this.lastUndoCheckpoint.delete(k);
+        } else {
+          this.lastUndoCheckpoint.set(k, cp.checkpointId);
+          this.keptBaseline.set(k, cp.checkpointId);
+        }
+      } catch {
+        // Dev server might be stopped; file restore itself succeeded.
+      }
+    }
+
+    return {
+      action: isRedo ? "redo" : "undo",
+      targetLabel: label,
+      restoredFiles,
+      removedFiles,
+      restoredCheckpointId,
+      timeline: this.list(root),
+    };
+  }
+
+  async capture(args: Record<string, unknown>) {
+    const workspacePath = rootOf(args.workspacePath);
+    const url = localUrl(args.url).href;
+    const viewport = String(args.viewport ?? "desktop");
+    const target = { workspacePath, url, viewport };
+    const cp = await this.run(target, "manual", "manual");
+    if (args.monitor === true && cp.screenshotHash) {
+      const root = key(workspacePath);
+      this.unwatch(root);
+      const monitor: Monitor = { ...target, sessionId: crypto.randomUUID() };
+      this.monitors.set(root, monitor);
+      try {
+        monitor.watcher = fs.watch(workspacePath, { recursive: true, persistent: false }, (_, file) => {
+          if (
+            !file ||
+            !/\.(?:[cm]?[jt]sx?|html?|css|scss|less|vue|svelte|svg|png|jpe?g|webp|astro)$/i.test(file) ||
+            /(^|[\\/])(?:node_modules|\.git|\.next|coverage|\.cache)([\\/]|$)/.test(file)
+          )
+            return;
+          clearTimeout(monitor.timer);
+          monitor.timer = setTimeout(() => this.onHook(workspacePath, "SourceChange"), 400);
+        });
+        monitor.watcher.on("error", () => {
+          monitor.watcher?.close();
+          monitor.watcher = undefined;
+        });
+      } catch {
+        /* Trusted hooks remain available on filesystems without recursive watch. */
+      }
+    }
+    return this.list(workspacePath);
+  }
+
+  private unwatch(root: string) {
+    const monitor = this.monitors.get(root);
+    clearTimeout(monitor?.timer);
+    monitor?.watcher?.close();
+    this.monitors.delete(root);
+  }
+
+  pause(input: unknown) {
+    const root = rootOf(input);
+    this.unwatch(key(root));
+    return this.list(root);
+  }
+
+  onHook(input: string, event: string) {
+    if (!this.monitors.size || !["PostToolUse", "Stop", "SourceChange"].includes(event)) return;
+    const root = key(rootOf(input));
+    const monitor = this.monitors.get(root);
+    if (!monitor) return;
+    if (monitor.running) {
+      monitor.queued = true;
+      return;
+    }
+    monitor.running = this.run(monitor, "code_edit", monitor.sessionId)
+      .then(() => {
+        monitor.error = undefined;
+      })
+      .catch((e) => {
+        monitor.error = String(e);
+      })
+      .finally(() => {
+        monitor.running = undefined;
+        if (monitor.queued && this.monitors.get(root) === monitor) {
+          monitor.queued = false;
+          this.onHook(input, event);
+        }
+      });
+  }
+
+  private async run(target: Target, cause: "manual" | "code_edit", sessionId: string) {
+    if (this.jobs.size >= 3) throw new Error("Recorder busy. Retry after current captures finish.");
+    const job = this.record(target, cause, sessionId);
+    this.jobs.add(job);
+    try {
+      return await job;
+    } finally {
+      this.jobs.delete(job);
+    }
+  }
+
+  private async record(target: Target, cause: "manual" | "code_edit", sessionId: string) {
+    const url = localUrl(target.url);
+    const preset = RESPONSIVE_PRESETS.find((p) => p.name === target.viewport);
+    if (!preset) throw new Error("Unknown viewport.");
+    const { projectId, appId } = this.target(target.workspacePath, url);
+    const sourceManifestHash = this.saveSourceSnapshot(target.workspacePath);
+    // Opt-in lives outside the repository. A checked-out project cannot opt itself in.
+    const config = path.join(this.dir, "session-origins.json");
+    const entries: unknown = fs.existsSync(config) ? JSON.parse(fs.readFileSync(config, "utf8")) : [];
+    const session =
+      Array.isArray(entries) &&
+      entries.find(
+        (e) =>
+          e?.workspacePath === target.workspacePath &&
+          e.origin === url.origin &&
+          typeof e.cookie === "string" &&
+          /^[\w-]+$/.test(e.cookie),
+      );
+    const cookieKey = JSON.stringify([appId, session?.cookie]);
+    const browser = await chromium.launch({ timeout: 15000 });
+    try {
+      const context = await browser.newContext({
+        viewport: { width: preset.width, height: preset.height },
+        serviceWorkers: "block",
+        acceptDownloads: false,
+      });
+      const cookie = session && this.cookies.get(cookieKey);
+      if (cookie) await context.addCookies([cookie]);
+      let attempted = false,
+        sessionFailed = false;
+      // Fetch redirects as responses so every hop is checked before following it.
+      await context.route("**/*", async (route) => {
+        const request = route.request();
+        const bootstrap =
+          session &&
+          !attempted &&
+          request.method() === "POST" &&
+          request.url() === url.origin + "/api/session" &&
+          request.headers().origin === url.origin &&
+          request.headers()["content-type"] === "application/json" &&
+          request.postData() === "{}";
+        if (
+          new URL(request.url()).origin !== url.origin ||
+          (!bootstrap && !["GET", "HEAD"].includes(request.method()))
+        )
+          return route.abort();
+        if (bootstrap) attempted = true;
+        try {
+          const response = await route.fetch({ maxRedirects: 0, timeout: 10000 });
+          if (bootstrap && !response.ok()) {
+            sessionFailed = true;
+            return await route.abort();
+          }
+          await route.fulfill({ response });
+        } catch {
+          if (bootstrap) sessionFailed = true;
+          await route.abort().catch(() => {});
+        }
+      });
+      await context.routeWebSocket("**/*", (socket) => socket.close());
+      const page = await context.newPage();
+      page.setDefaultTimeout(12000);
+      const response = await page.goto(url.href, { waitUntil: "load" });
+      if (!response?.ok() || localUrl(page.url()).origin !== url.origin)
+        throw new Error("Cannot capture local page (HTTP " + (response?.status() ?? "unavailable") + ").");
+      await page.waitForLoadState("networkidle", { timeout: 4500 }).catch(() => {});
+      if (attempted) {
+        const current = (await context.cookies(url.origin + "/api/session")).find((c) => c.name === session.cookie);
+        if (!current || sessionFailed)
+          throw new Error("Session initialization failed. Check the configured cookie and local app.");
+        this.cookies.set(cookieKey, current);
+      }
+      const body = (await page.locator("body").innerText()).trim();
+      if (
+        /^(?:Error:\s*)?(?:Failed to fetch|NetworkError|Cannot GET |Internal Server Error|Application error)/i.test(
+          body,
+        ) ||
+        (!body && !(await page.locator("img,svg,canvas,video,iframe,[role=img]").count()))
+      )
+        throw new Error(
+          "Page did not render. Check API availability and session configuration. Writes are blocked by default.",
+        );
+      const passwordRule: PrivacyRule = {
+        id: "default-sensitive",
+        projectId,
+        kind: "selector",
+        pattern: 'input[type="password"],[data-vcr-private]',
+        enabled: true,
+        createdAt: new Date().toISOString(),
+      };
+      const prevHistory = this.history(target.workspacePath);
+      const prevCp = prevHistory.at(-1);
+      if (
+        cause === "code_edit" &&
+        prevCp?.sourceManifestHash &&
+        prevCp.sourceManifestHash !== sourceManifestHash &&
+        this.store.cas.has(prevCp.sourceManifestHash)
+      ) {
+        const rk = key(target.workspacePath);
+        const uStack = this.undoStack.get(rk) ?? [];
+        if (uStack.at(-1)?.manifestHash !== prevCp.sourceManifestHash) {
+          uStack.push({ manifestHash: prevCp.sourceManifestHash, checkpointId: prevCp.checkpointId, label: `#${prevCp.seq}` });
+          this.undoStack.set(rk, uStack.slice(-20));
+        }
+        this.redoStack.delete(rk);
+        this.lastUndoCheckpoint.delete(rk);
+      }
+      const result = await captureStablePageCheckpoint(this.store, page, {
+        projectId,
+        appId,
+        sessionId,
+        cause,
+        reuseSourceManifestHash: sourceManifestHash,
+        skipIfUnchangedFrom: cause === "code_edit" ? prevCp : undefined,
+        privacyRules: [passwordRule, ...this.store.listPrivacyRules(projectId)],
+      });
+      return result.checkpoint;
+    } finally {
+      await browser.close();
+    }
+  }
+
+  async compare(args: Record<string, unknown>) {
+    const root = rootOf(args.workspacePath);
+    const history = this.history(root);
+    function find(id: unknown) {
+      const cp = history.find((c) => c.checkpointId === id);
+      if (!cp) throw new Error("Checkpoint unavailable in this workspace.");
+      return cp;
+    }
+    const before = find(args.beforeCheckpointId);
+    const after = find(args.afterCheckpointId);
+    const frame = (cp: CheckpointRecord) =>
+      cp.screenshotHash ? this.store.cas.getBuffer(cp.screenshotHash) : undefined;
+    const elements = (cp: CheckpointRecord) =>
+      cp.elementMapHash
+        ? this.store.cas.getJson<{ elements: ElementNode[] }>(cp.elementMapHash).elements
+        : undefined;
+    const beforePng = frame(before),
+      afterPng = frame(after);
+    const beforeElements = elements(before),
+      afterElements = elements(after);
+    const viewport = after.evidence?.viewport;
+    const sameSize =
+      viewport &&
+      viewport.width === before.evidence?.viewport.width &&
+      viewport.height === before.evidence?.viewport.height;
+    const { diff, rawDiffPng } = await compareCheckpoints({
+      projectId: after.projectId,
+      beforeCheckpointId: before.checkpointId,
+      afterCheckpointId: after.checkpointId,
+      route: after.evidence?.route ?? "",
+      viewportLabel: viewport ? viewport.width + "x" + viewport.height : "",
+      beforePng,
+      afterPng,
+      beforeElements,
+      afterElements,
+    });
+
+    const beforeMap = this.loadManifestMap(before.sourceManifestHash);
+    const afterMap = this.loadManifestMap(after.sourceManifestHash);
+    const fileDiffs: FileDiffSummary[] = [];
+    if (beforeMap && afterMap && before.checkpointId !== after.checkpointId) {
+      const allPaths = Array.from(new Set([...beforeMap.keys(), ...afterMap.keys()])).sort();
+      for (const rel of allPaths) {
+        if (fileDiffs.length >= 20) break;
+        const bEntry = beforeMap.get(rel);
+        const aEntry = afterMap.get(rel);
+        if (bEntry && aEntry && bEntry.hash === aEntry.hash) continue;
+        const oldText = bEntry && this.store.cas.has(bEntry.hash) ? this.store.cas.getBuffer(bEntry.hash).toString("utf8") : null;
+        const newText = aEntry && this.store.cas.has(aEntry.hash) ? this.store.cas.getBuffer(aEntry.hash).toString("utf8") : null;
+        fileDiffs.push(computeFileDiff(rel, oldText, newText));
+      }
+    }
+
+    const png = (data?: Buffer | null) => data && "data:image/png;base64," + data.toString("base64");
+    const k = key(root);
+    return {
+      before: png(beforePng),
+      after: png(afterPng),
+      raw: sameSize ? png(rawDiffPng) : undefined,
+      changes: diff.changes,
+      ratio: sameSize ? diff.pixelDiffRatio : -1,
+      uncertain: diff.uncertainMatches,
+      afterElements,
+      beforeElements,
+      redactions: after.evidence?.redactionsApplied ?? 0,
+      appId: after.appId,
+      projectId: after.projectId,
+      fileDiffs,
+      canRestoreBefore: !!beforeMap,
+      canRestoreAfter: !!afterMap,
+      kept: this.keptBaseline.get(k) === after.checkpointId,
+      canRedo: (this.redoStack.get(k)?.length ?? 0) > 0,
+    };
+  }
+}

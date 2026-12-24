@@ -21,6 +21,7 @@ export async function callLocalService(
 
   return new Promise<PipeResponse>((resolve, reject) => {
     const socket = net.createConnection(pipePath);
+    socket.setEncoding("utf8");
     let buffer = "";
     let settled = false;
 

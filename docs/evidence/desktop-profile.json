@@ -1,0 +1,40 @@
+{
+  "checkedAt": "2026-12-24T20:41:27.577Z",
+  "host": "vcr_verification/0.180.0 (Windows 10.0.19045; x86_64) WindowsTerminal (vcr_verification; 1.0)",
+  "plugin": "visual-change-review@vcr-local",
+  "version": "0.2.0",
+  "enabled": true,
+  "skillEnabled": true,
+  "hookTrust": {
+    "preToolUse": "trusted",
+    "postToolUse": "trusted",
+    "sessionStart": "trusted",
+    "stop": "trusted"
+  },
+  "tools": [
+    "vcr_attach_selection",
+    "vcr_capture",
+    "vcr_compare",
+    "vcr_open_external_browser",
+    "vcr_open_panel",
+    "vcr_pause",
+    "vcr_record_hook",
+    "vcr_status",
+    "vcr_timeline"
+  ],
+  "panelBytes": 238905,
+  "fixtureCaptures": 3,
+  "delivered": [
+    "SessionStart",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop"
+  ],
+  "causes": [
+    "manual",
+    "code_edit",
+    "code_edit"
+  ],
+  "compared": true,
+  "guiTested": false
+}

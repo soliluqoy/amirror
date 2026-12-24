@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-24T19:32:42.878Z",
+  "timestamp": "2026-12-24T20:34:05.436Z",
   "passed": true,
   "stepsVerified": {
     "offlineUncommittedStartPreserved": true,
@@ -18,22 +18,22 @@
   "checkpointCountInRestoredStore": 8,
   "applyReceipt": {
     "operationId": "e2e-apply-outline-only",
-    "proposalId": "prop_ddbd1bd98bc0",
+    "proposalId": "prop_6869b0bebf92",
     "projectId": "proj_e2e_checkout",
     "appliedRevision": "b9ec03caa340d298",
     "filesTouched": [
       "src/server.mjs"
     ],
     "gitIndexPreserved": true,
-    "appliedAt": "2026-12-24T19:32:39.600Z",
-    "postCaptureCheckpointId": "chk_75c35d962761"
+    "appliedAt": "2026-12-24T20:34:02.149Z",
+    "postCaptureCheckpointId": "chk_f32382391043"
   },
   "restoredStorageBreakdownBytes": {
     "source": 43221,
     "dependencies": 2186,
     "frames": 738216,
-    "metadata": 121165,
-    "totalUniqueBytes": 904788,
+    "metadata": 127117,
+    "totalUniqueBytes": 910740,
     "objectCount": 29
   }
 }

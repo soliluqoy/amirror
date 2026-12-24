@@ -1,41 +1,22 @@
-# Desktop Capability Matrix — Phase 1 Exit Evidence
+# Desktop verification for Visual Change Review 0.2.0
 
-- **Captured:** 2026-12-24 (`docs/evidence/phase1-verification.json`)
-- **Host OS:** Microsoft Windows 10 Pro `10.0.19045` (Build 19045, x64)
-- **Runtime:** Node.js `v24.22.3`, npm `11.19.1`, Git `2.56.1.windows.2`, Docker Server `29.8.2` (WSL2 Ubuntu), built-in `.NET Framework` `csc.exe` (`v4.0.30319`)
-- **Desktop Host Installed:** `OpenAI.Codex` `26.1218.6710.0` (`OpenAI.Codex_2p2nqsd0c76g0`)
-- **Machine Evidence File:** [phase1-verification.json](evidence/phase1-verification.json)
+Tested on Windows 10 build 19045 with ChatGPT (OpenAI.Codex 26.1218.6710.0), Codex CLI 0.180.0, Node 24.22.3 and Docker Desktop engine 29.8.2. The desktop profile and a Chromium test host were checked independently.
 
-## Status Legend
+| Area | Result | Evidence and limits |
+| --- | --- | --- |
+| Install | Passed | The [profile check](evidence/desktop-profile.json) found the enabled local plugin, skill, nine MCP tools, and panel HTML. An ephemeral thread used the installed server to discover two apps and compare real mobile captures in a temporary store. |
+| Hook delivery | Passed in the app server | All four commands were enabled and trusted. An ephemeral test session using a local response fixture delivered SessionStart, PreToolUse, PostToolUse and Stop. The history contained one manual and two automatic captures. The test used a harmless shell command and changed the fixture page independently. |
+| Review panel | Passed in Chromium | The installed HTML loaded in an iframe with a test MCP host. Capture, monitor, manual refresh, visual changes, pixel view, selection context, browser handoff, pause and restart were exercised. Live ChatGPT rendering, actual context attachment and browser targeting remain unverified. |
+| Recording | Available with limits | Each capture opens a clean Chromium page. The desktop path supports local HTTP only. It does not watch an existing signed-in tab, save source automatically or capture every interaction. Hook captures require monitoring to be enabled for a project. |
+| Data handling | Checked at tool boundary | The [profile test](../scripts/verify-install.mjs) found comparison images in panel metadata and no base64 in the text response. The desktop test checked redaction, blocked POST, invalid URLs, cross-workspace checkpoint rejection and omission of raw hook input. Host transport beyond this boundary was not audited. |
+| Isolation | Passed in separate fixtures | [Windows and Docker canaries](evidence/phase1-verification.json) verified disposable edits, denied original writes, denied external canary reads, blocked test network requests and process cleanup. No unrestricted fallback was allowed. |
+| Approval and restore | Library only | The [checkout suite](evidence/phase7-e2e-report.json) exercised partial acceptance, staged and uncommitted work preservation, rejection and restore. The [proposal test](../packages/isolation/src/proposal-engine.test.ts) also verifies stale or modified previews are refused. Desktop decisions are annotations and cannot apply changes. |
+| Coverage and replay | Library only | The [coverage suite](evidence/phase6-coverage-replay-report.json) exercises static, SSR, multi-app and non-Git fixtures, expected missing or broken routes, skipped mutations and offline reconstruction. |
+| Long sessions | Open | No multi-hour soak or sustained desktop monitoring was completed. |
 
-- **VERIFIED (Automated)** — Proven end-to-end on this workstation with recorded evidence.
-- **VERIFIED (Harness) / PENDING LIVE DESKTOP UI** — Protocol, manifests, local daemon, MCP stdio server, and React panel bundle verified against a real MCP client; live rendering/event delivery inside the running `OpenAI.Codex` GUI still requires interactive testing.
-- **KNOWN LIMITATION** — Confirmed restriction from observed platform documentation or host behavior.
+## Live desktop checklist
 
----
-
-## Capability Matrix
-
-| Area | Capability / Check | Status | Observed Evidence & Remaining Limitations |
-|---|---|---|---|
-| **Local Daemon** | Single-per-user Windows Named Pipe (`\\.\pipe\vcr-service-<user>`) + authenticated loopback dev bridge | **VERIFIED (Automated)** | Service listens on `\\.\pipe\vcr-*`, accepts concurrent clients, persists runtime logs, and authenticates bridge POSTs via random `X-VCR-Token`. |
-| **MCP Server** | Stdio MCP adapter (`@modelcontextprotocol/sdk`) exposing tools + `ui://vcr/panel.html` (`text/html;profile=mcp-app`) | **VERIFIED (Automated)** | Real `StdioClientTransport` verified all 5 tools (`vcr_open_panel`, `vcr_status`, `vcr_record_hook`, `vcr_attach_selection`, `vcr_open_external_browser`) and 1.26 MB self-contained React HTML resource. |
-| **Data Separation** | Panel-only `_meta` vs model-visible `content` separation | **VERIFIED (Harness) / PENDING LIVE DESKTOP UI** | Verified `vcr_open_panel` puts raw bridge token/service state only in `_meta.panelOnlyData` and omits it from `content[0].text`. Live `OpenAI.Codex` wire trace still required before claiming raw captures never leave the device. |
-| **Conversation Panel** | React + TS panel mounted beside chat in `OpenAI.Codex` (`26.1218.6710.0`) | **PENDING LIVE DESKTOP UI** | Plugin manifests written in both `plugin/plugin.json` (`extensions.com.openai`) and `plugin/.codex-plugin/plugin.json` + `.mcp.json` matching bundled `OpenAI.Codex` plugins. Needs live load in `OpenAI.Codex`. |
-| **Lifecycle Hooks** | `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop` firing before panel opens | **VERIFIED (Harness) / PENDING LIVE DESKTOP UI** | `hook-cli.js` recorded 3 lifecycle events into local service before MCP panel opened and auto-discovered both a multi-app repo (`web-store` Vite + `admin-portal` Next.js) and a non-Git static HTML folder (`hasGit: false`). Needs live hook trust & trigger test inside `OpenAI.Codex`. |
-| **Live Tab Access** | Observing actual interactive tab (scroll, modal state, element bounds) | **VERIFIED (Harness) / PENDING LIVE DESKTOP UI** | Dev-only bridge (`/vcr-bridge.js`) streamed scroll (`y: 420`) and modal open (`details-modal`) events with element bounds into local service. Note from bundled `OpenAI.Codex` `mcp-apps.md`: *"Screenshots of apps containing embedded frames and clicks inside transformed frames are unsupported."* |
-| **Selection -> Chat** | Selecting an element in panel and attaching context to intended chat | **VERIFIED (Harness) / PENDING LIVE DESKTOP UI** | `vcr_attach_selection` recorded target selector, checkpoint pair, scope (`selected_instance`), and omitted excluded items (`excludedCount: 1`). Panel calls `ui/update-model-context` and `ui/message`; needs live composer verification in `OpenAI.Codex`. |
-| **Blocked Iframe & Browser Handoff** | Detecting `X-Frame-Options: DENY` / `CSP frame-ancestors 'none'` and preserving panel state | **VERIFIED (Harness) / PENDING LIVE DESKTOP UI** | Fixture `/blocked` verified returning `X-Frame-Options: DENY` + `Content-Security-Policy: frame-ancestors 'none'`. `vcr_open_external_browser` persisted `beforeCheckpointId`, `afterCheckpointId`, `selectedChangeId`, and `pendingDecisions` across handoff, with direct-link fallback if `ui/open-link` does not auto-target built-in browser or carry auth session. |
-| **Windows Native Isolation** | Win32 AppContainer (`VcrAppContainerRunner.exe` built via `csc.exe`) + Job Object (`KILL_ON_JOB_CLOSE`) | **VERIFIED (Automated)** | Canary pass in 3.2s: `canEditCopy=true`, `blockedOriginalWrite=true (EPERM)`, `blockedExternalSecretRead=true (EPERM)`, `blockedProdNetwork=true (ETIMEDOUT, 0 hits)`, clean teardown. **Implementation note:** Node 24 requires `--preserve-symlinks-main` inside AppContainer so `realpathSync` does not `lstat('C:\')`. Localhost preview loopback (`CheckNetIsolation`) will be verified in Phase 5. |
-| **Docker Isolation** | `node:24-alpine`, non-root `1000:1000`, `--read-only`, `--cap-drop=ALL`, `--security-opt no-new-privileges`, `--network=none` | **VERIFIED (Automated)** | Canary pass in 6.1s on Docker `29.8.2`: `canEditCopy=true`, `blockedOriginalWrite=true (EROFS)`, `blockedExternalSecretRead=true (EACCES)`, `blockedProdNetwork=true (AbortError, 0 hits)`, clean teardown. Playwright Docker sandboxing will be verified in Phase 5/6. |
-| **Fail-Closed Runner Policy** | Docker unavailable refuses unrestricted host fallback | **VERIFIED (Automated)** | `runIsolated(..., { preferred: "docker", allowSwitch: false })` threw `Refusing unrestricted fallback` with zero host execution. |
-
----
-
-## How to Run the Live `OpenAI.Codex` Desktop Check
-
-1. Build workspace (already compiled): `npm run build`
-2. Load the local plugin folder `C:\zsolusi\diff-plugin\plugin` in `OpenAI.Codex` (Settings -> Plugins / Local plugin directory) and review/approve the lifecycle hooks in Settings -> Hooks.
-3. Start the fixture app in a terminal: `npm start -w @vcr/fixture-checkout`
-4. Open a new chat in `OpenAI.Codex` against a test workspace *without* opening the panel first, issue one edit prompt, and verify `vcr_status` reports recorded `SessionStart`/`PreToolUse` hooks.
-5. Invoke `vcr_open_panel`, test selecting a control + **Attach Selection to Chat**, and click **Embed /blocked** to confirm live built-in browser handoff behavior.
+1. Follow the [setup guide](setup-and-limits.md) to start a development page. Open Visual Change Review from a new local project chat. Confirm the panel displays the correct directory and an empty history for a new project.
+2. Capture a baseline, edit one visible button, capture again and inspect the matching DOM change and pixel comparison. Attach the selected button and verify the intended chat receives its context.
+3. Review the four hook commands in Settings > Hooks. After approval, run `npm run verify:install -- --hooks` to check delivery. Enable monitoring, perform a normal edit, load history and check for a new code_edit entry. Pause monitoring and verify further edits stop producing entries.
+4. Test Open in browser and confirm the intended browser opens. Check that the comparison remains selected. Reopen the panel and verify saved history remains available.

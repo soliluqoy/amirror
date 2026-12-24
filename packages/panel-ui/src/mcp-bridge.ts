@@ -1,6 +1,6 @@
 /**
  * Minimal MCP Apps JSON-RPC over postMessage bridge (ui/initialize, tools/call,
- * ui/message, ui/open-link, ui/update-model-context) with standalone fallback.
+ * ui/message, ui/open-link, ui/update-model-context, host theming) with standalone fallback.
  */
 
 interface PendingCall {
@@ -8,16 +8,39 @@ interface PendingCall {
   reject: (err: Error) => void;
 }
 
+export interface HostContext {
+  theme?: "light" | "dark";
+  styles?: { variables?: Record<string, string> };
+}
+
 export class McpHostBridge {
   private nextId = 1;
   private pending = new Map<number, PendingCall>();
   private connected = false;
   private hostCapabilities: Record<string, unknown> = {};
+  private hostContext: HostContext = {};
 
   constructor() {
     window.addEventListener("message", (event: MessageEvent) => {
+      if (event.source !== window.parent || window.parent === window) return;
       const msg = event.data;
       if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+      if (msg.method === "ui/notifications/tool-result") {
+        this.onResult?.(msg.params);
+        return;
+      }
+      if (msg.method === "ui/notifications/tool-input") {
+        this.onInput?.(msg.params);
+        return;
+      }
+      if (msg.method === "ui/notifications/host-context-changed") {
+        this.applyHostContext(msg.params as HostContext);
+        return;
+      }
+      if (msg.method === "ping" && typeof msg.id === "number") {
+        window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
+        return;
+      }
       if (typeof msg.id === "number" && this.pending.has(msg.id)) {
         const entry = this.pending.get(msg.id)!;
         this.pending.delete(msg.id);
@@ -30,12 +53,36 @@ export class McpHostBridge {
     });
   }
 
+  onResult?: (result: any) => void;
+  onInput?: (input: any) => void;
+
   get isConnected(): boolean {
     return this.connected;
   }
 
   get capabilities(): Record<string, unknown> {
     return this.hostCapabilities;
+  }
+
+  get canUpdateModelContext(): boolean {
+    return !this.connected || !this.hostCapabilities || "updateModelContext" in this.hostCapabilities || Object.keys(this.hostCapabilities).length === 0;
+  }
+
+  private applyHostContext(ctx?: HostContext) {
+    if (!ctx || typeof ctx !== "object") return;
+    this.hostContext = { ...this.hostContext, ...ctx };
+    if (ctx.theme === "light" || ctx.theme === "dark") {
+      document.documentElement.dataset.theme = ctx.theme;
+      document.documentElement.style.colorScheme = ctx.theme;
+    }
+    const vars = ctx.styles?.variables;
+    if (vars && typeof vars === "object") {
+      for (const [k, v] of Object.entries(vars)) {
+        if (k.startsWith("--") && typeof v === "string") {
+          document.documentElement.style.setProperty(k, v);
+        }
+      }
+    }
   }
 
   private request(method: string, params?: Record<string, unknown>, timeoutMs = 4000): Promise<unknown> {
@@ -65,12 +112,13 @@ export class McpHostBridge {
   async initialize(): Promise<{ connected: boolean; hostInfo?: unknown }> {
     try {
       const res = (await this.request("ui/initialize", {
-        appInfo: { name: "visual-change-review-panel", version: "0.1.0" },
+        appInfo: { name: "amirror-panel", version: "0.4.0" },
         appCapabilities: {},
         protocolVersion: "2026-01-26",
       })) as Record<string, unknown>;
       this.connected = true;
       this.hostCapabilities = (res?.hostCapabilities as Record<string, unknown>) || {};
+      this.applyHostContext(res?.hostContext as HostContext | undefined);
       window.parent.postMessage(
         { jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} },
         "*",
@@ -83,27 +131,33 @@ export class McpHostBridge {
   }
 
   async callTool(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
-    return this.request("tools/call", { name, arguments: args }, 10000);
+    const result: any = await this.request("tools/call", { name, arguments: args }, 60000);
+    if (result?.isError) throw new Error(result.content?.[0]?.text || "Tool failed");
+    return result;
   }
 
   async sendChatMessage(text: string): Promise<{ ok: boolean; error?: string }> {
     try {
-      await this.request("ui/message", {
+      const res = await this.request("ui/message", {
         role: "user",
         content: [{ type: "text", text }],
       });
-      return { ok: true };
+      return (res as any)?.isError ? { ok: false } : { ok: true };
     } catch (err) {
       return { ok: false, error: String(err) };
     }
   }
 
-  async updateModelContext(text: string): Promise<{ ok: boolean; error?: string }> {
+  async updateModelContext(text: string, label?: string): Promise<{ ok: boolean; error?: string }> {
     try {
-      await this.request("ui/update-model-context", {
-        content: [{ type: "text", text }],
+      const block: Record<string, unknown> = { type: "text", text };
+      if (label) {
+        block._meta = { "com.google.antigravity/ui": { label } };
+      }
+      const res = await this.request("ui/update-model-context", {
+        content: [block],
       });
-      return { ok: true };
+      return (res as any)?.isError ? { ok: false } : { ok: true };
     } catch (err) {
       return { ok: false, error: String(err) };
     }
@@ -111,8 +165,8 @@ export class McpHostBridge {
 
   async openExternalLink(url: string): Promise<{ ok: boolean; error?: string }> {
     try {
-      await this.request("ui/open-link", { url });
-      return { ok: true };
+      const res = await this.request("ui/open-link", { url });
+      return (res as any)?.isError ? { ok: false } : { ok: true };
     } catch (err) {
       return { ok: false, error: String(err) };
     }

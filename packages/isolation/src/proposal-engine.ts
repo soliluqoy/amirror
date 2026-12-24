@@ -190,10 +190,21 @@ export async function buildProposalInIsolation(
   },
 ): Promise<ProposalBuildResult> {
   const proposalId = params.proposalId || `prop_${crypto.randomBytes(6).toString("hex")}`;
+  if (!/^[a-zA-Z0-9_-]{1,96}$/.test(proposalId)) throw new Error("Invalid proposal ID");
   const inv = inventoryWorkspace(params.projectRoot);
+  const ids = new Set(params.editUnits.map(unit => unit.id));
+  if (ids.size !== params.editUnits.length || params.acceptedIds?.some(id => !ids.has(id)))
+    throw new Error("Unknown or duplicate edit ID");
+  for (const unit of params.editUnits) {
+    if (!Object.hasOwn(inv.fileHashes, unit.relPath) || !unit.targetText || unit.relPath === ".vcr-apply-preview.mjs")
+      throw new Error("Edits require an existing project file and a nonempty target");
+    if (unit.dependsOn?.some(id => !ids.has(id))) throw new Error("Missing edit dependency");
+  }
   const requested = params.acceptedIds ?? params.editUnits.map((u) => u.id);
   const { resolvedIds } = resolveDependentSelection(params.editUnits, requested);
   const selectedUnits = params.editUnits.filter((u) => resolvedIds.includes(u.id));
+
+  if (!selectedUnits.length) throw new Error("Choose at least one edit");
 
   // Detect any edit unit whose declared effect exceeds the reviewer's authorized scope
   const outOfScopeWarnings: string[] = [];
@@ -221,7 +232,11 @@ for (const edit of edits) {
     console.error("TARGET_NOT_FOUND:" + edit.id + ":" + edit.relPath);
     process.exit(10);
   }
-  const updated = content.replace(edit.targetText, edit.replacementText);
+  if (content.indexOf(edit.targetText) !== content.lastIndexOf(edit.targetText)) {
+    console.error("AMBIGUOUS_TARGET:" + edit.id);
+    process.exit(11);
+  }
+  const updated = content.replace(edit.targetText, () => edit.replacementText);
   fs.writeFileSync(target, updated, "utf8");
 }
 ${params.verifyScript || 'console.log("ISOLATED_VERIFY_OK");'}
@@ -343,9 +358,13 @@ export async function applyApprovedProposal(
   replayedExistingReceipt: boolean;
   postCaptureNeedsRetry: boolean;
 }> {
+  if (!/^[a-zA-Z0-9_-]{1,96}$/.test(approval.operationId)) throw new Error("Invalid operation ID");
   // 1. Idempotency check
   const existingReceipt = store.getApplyReceipt(approval.operationId);
   if (existingReceipt) {
+    if (existingReceipt.proposalId !== proposal.proposalId || existingReceipt.projectId !== proposal.projectId ||
+        approval.approvedPreviewRevision !== proposal.previewRevision)
+      throw new UnseenRevisionError("Operation ID already used for a different approval.");
     return {
       receipt: existingReceipt,
       replayedExistingReceipt: true,
@@ -370,6 +389,16 @@ export async function applyApprovedProposal(
     );
   }
 
+  const saved = store.getProposal(proposal.proposalId);
+  if (!saved || saved.status !== "pending" || saved.projectId !== proposal.projectId ||
+      saved.baseRevision !== proposal.baseRevision || saved.previewRevision !== proposal.previewRevision ||
+      saved.scope !== proposal.scope || saved.changesJson !== JSON.stringify(proposal.editUnits) ||
+      saved.selectedIdsJson !== JSON.stringify(proposal.acceptedIds)) {
+    throw new UnseenRevisionError("This preview is no longer pending or has changed.");
+  }
+  const preview = inventoryWorkspace(proposal.previewCopyDir);
+  if (preview.revisionHash !== proposal.previewRevision)
+    throw new UnseenRevisionError("Preview contents changed. Rebuild and re-approve.");
   const touchedRelPaths = Array.from(
     new Set(
       proposal.editUnits
@@ -397,6 +426,18 @@ export async function applyApprovedProposal(
     );
   }
 
+  if (currentInv.revisionHash !== proposal.baseRevision || currentInv.gitIndexTree !== proposal.baseGitIndexTree)
+    throw new StaleApprovalError("Workspace or staged changes differ from the approved baseline.", []);
+  // Read and check every byte that will be installed before writing to the workspace.
+  const verified = touchedRelPaths.map(rel => {
+    if (!Object.hasOwn(currentInv.fileHashes, rel) || !Object.hasOwn(preview.fileHashes, rel))
+      throw new UnseenRevisionError("Missing approved project file.");
+    const bytes = fs.readFileSync(path.join(proposal.previewCopyDir, rel));
+    if (crypto.createHash("sha256").update(bytes).digest("hex") !== preview.fileHashes[rel])
+      throw new UnseenRevisionError("Preview file changed during review.");
+    return bytes;
+  });
+
   // 4. Write recovery journal BEFORE touching any file in projectRoot
   const journalDir = path.join(store.storeDir, "journals", approval.operationId);
   fs.mkdirSync(journalDir, { recursive: true });
@@ -418,16 +459,22 @@ export async function applyApprovedProposal(
     "utf8",
   );
 
+  let written = 0;
   // 5. Apply approved files from verified previewCopyDir with rollback on crash/error
   try {
     for (let i = 0; i < touchedRelPaths.length; i++) {
       const rel = touchedRelPaths[i];
-      const src = path.join(proposal.previewCopyDir, rel);
       const dst = path.join(proposal.projectRoot, rel);
-      const content = fs.readFileSync(src);
-      const tmpDst = `${dst}.vcr-apply-tmp`;
-      fs.writeFileSync(tmpDst, content);
-      fs.renameSync(tmpDst, dst);
+      if (crypto.createHash("sha256").update(fs.readFileSync(dst)).digest("hex") !== currentInv.fileHashes[rel])
+        throw new StaleApprovalError("File changed during apply", [rel]);
+      const tmpDst = dst + "." + crypto.randomUUID() + ".vcr-apply-tmp";
+      try {
+        fs.writeFileSync(tmpDst, verified[i], {flag:"wx", mode: fs.statSync(dst).mode});
+        fs.renameSync(tmpDst, dst);
+        written++;
+      } finally {
+        fs.rmSync(tmpDst, {force:true});
+      }
 
       if (
         approval.simulateCrashAfterFileIndex !== undefined &&
@@ -437,8 +484,8 @@ export async function applyApprovedProposal(
       }
     }
   } catch (err) {
-    // Roll back EVERY touched file from recovery backups!
-    for (const b of backups) {
+    // Leave files we never wrote alone.
+    for (const b of backups.slice(0, written)) {
       const origPath = path.join(proposal.projectRoot, b.relPath);
       if (b.existed && fs.existsSync(b.backupPath)) {
         fs.copyFileSync(b.backupPath, origPath);

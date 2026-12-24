@@ -1,0 +1,32 @@
+import {snapshot,reviewQueue} from "./source-edits.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import assert from "node:assert/strict";
+const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"vcr-decisions-")));
+const file=path.join(root,"App.jsx"),css=path.join(root,"style.css");
+const original="export function App(){\r\n  return <div>Hi</div>;\r\n}\r\n";
+try{
+ fs.writeFileSync(file,original);fs.writeFileSync(css,"div { color: red }");
+ const queue=reviewQueue(root),files=snapshot(root);
+ const change=(before,after,file="App.jsx")=>({file,before,after});
+ const make=(...edits)=>queue.propose(files,{request:"test",selector:"div"},{edits,reply:"test",styles:{}});
+ const a=make(change("Hi","Hello")),b=make(change("App()","App(props)")),c=make(change("Hi","Bye"));
+ const d=make(change("red","blue","style.css"));
+ assert.throws(()=>make(change("Hi","x","../outside.jsx")));
+ assert.throws(()=>make(change("return","return {")));
+ assert.throws(()=>make(change("div","section")));
+ queue.decide(a.id,"accept");queue.decide(b.id,"accept");
+ assert.equal(fs.readFileSync(file,"utf8"),original.replace("Hi","Hello").replace("App()","App(props)"));
+ assert.throws(()=>queue.decide(c.id,"accept"));
+ assert.throws(()=>queue.decide(a.id,"undo"));
+ queue.decide(b.id,"undo");queue.decide(a.id,"undo");
+ assert.equal(fs.readFileSync(file,"utf8"),original);
+ fs.writeFileSync(css,"div { color: green }");
+ assert.throws(()=>queue.decide(d.id,"accept"));
+ queue.decide(d.id,"reject");
+ assert.throws(()=>queue.decide(d.id,"accept"));
+ assert.equal(fs.readFileSync(css,"utf8"),"div { color: green }");
+ assert.throws(()=>queue.decide("unknown","accept"));
+ console.log("PASS independent same-file edits, conflicts, external edits, invalid syntax, path scope, rejected IDs, undo and CRLF.");
+}finally{fs.rmSync(root,{recursive:true,force:true})}

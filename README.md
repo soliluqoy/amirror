@@ -1,46 +1,75 @@
-# Visual change review for ChatGPT desktop
+# AMirror
 
-Track a web app across long coding sessions, compare any two recorded views and request an edit by selecting an element. Keep the working project untouched until the user approves a canvas proposal.
+**AMirror** is a live split-screen full-stack sandbox and visual diff plugin for **Antigravity** and **Codex Desktop**.
 
-**Project status** — Personal Windows desktop implementation built and verified across Phases 1–7 automated suites (`npm run build`, `npm test`, `verify:phase1`, `verify:phase6`, `verify:phase7`). Live interactive GUI verification inside `OpenAI.Codex` and a multi-hour live soak remain tracked in [docs/capability-matrix.md](docs/capability-matrix.md) and [IMPLEMENTATION.md](IMPLEMENTATION.md). See [docs/setup-and-limits.md](docs/setup-and-limits.md) to install and run locally.
+Watch local web apps as you edit, compare visual and line-level code diffs with 1-click **Undo / Redo**, or pop out the zero-touch **Live Split Workbench** to propose UI and backend edits, test them live in an isolated shadow sandbox with an in-memory database and live API inspector, and accept or discard before anything touches your workspace.
 
-## Reading order
+---
 
-| Document | Use it to answer |
-| --- | --- |
-| [Product brief](PRODUCT-BRIEF.md) | What did the user choose? What existing systems informed the design? |
-| [Engineering blueprint](ENGINEERING-BLUEPRINT.md) | Which components own each responsibility? How do capture, storage, matching, isolation and approval work? |
-| [Implementation directives and acceptance checklist](IMPLEMENTATION.md) | What should be built first? What evidence is needed to complete each phase? |
+## Key Features
 
-The brief and blueprint contain the full text of the two planning Pages, with local navigation and adjusted heading levels. The checklist translates those decisions into work items. This is a local snapshot. Later changes to the Pages do not automatically update these files.
+- **Antigravity Side Pane & Sidebar MCP App (`AMirror`):**
+  - Clean **Before / After** comparison (`Split` draggable 50/50 divider, `Side by side`, `After`, and pixel `Diff`).
+  - Automatic file-watching & lifecycle hook captures (`Watching` / `Paused`).
+  - Lightweight content-addressed source snapshots on every capture with inline **Code diff** and real 1-click **Undo / Redo** (backed by a per-workspace undo/redo stack).
+  - Click any element on the preview to attach it to chat in one click.
+  - Optional **History** drawer for browsing or restoring older snapshots, and 1-click **Recent projects** switching.
+- **Full-Window Live Split Workbench (`vcr_open_live_viewer`):**
+  - **Zero-touch loopback proxy** ([scripts/live-proxy.mjs](scripts/live-proxy.mjs)) — injects the live bridge in memory with no helper files added to target repos.
+  - **Left pane (Original):** Browsable local site, completely untouched until you click Accept.
+  - **Right pane (Preview & Shadow Sandbox):** Select any element, ask Antigravity (`agy`) or Codex (`codex`) for CSS, UI, or full-stack backend changes, and click **Test live** to run modified frontend + backend in a disposable temp shadow directory with `:memory:` SQLite and a live **API & Error Inspector** (`API: N`).
+  - **Direct Accept / Discard / 1-click Undo:** Atomic multi-file writes with stale-file conflict checks and byte-identical Undo.
 
-## Two workflows share one timeline
+---
 
-| Entry point | Where edits run | When the working project changes |
-| --- | --- | --- |
-| Ordinary ChatGPT coding request | Existing coding workspace | Immediately under the usual coding workflow. Capture history automatically. |
-| Request from a canvas selection | Restricted Windows process or disposable Docker environment | Only after the user approves the exact combined preview. |
+## Quick Start
 
-## Proposed architecture
+### Requirements
+- Node.js 24+
+- Playwright Chromium (`npx playwright install chromium` if not already installed)
+- Antigravity (`agy`) and/or Codex (`codex`) CLI for live workbench edit proposals
 
-```mermaid
-flowchart TD
-  A[Ordinary chat edits] --> W[Working project]
-  W --> R[Source and browser recorder]
-  B[Monitored app interactions and live data] --> R
-  R --> H[Local checkpoint history]
-  H --> D[Visual comparison engine]
-  D --> C[Side-by-side canvas and change navigator]
-  C -->|Selected edit and context| P[Isolated proposal runner]
-  P -->|Rendered proposal| D
-  C -->|Explicit approval| V[Verify project and revision]
-  V -->|Current and approved| W
-  V -->|Stale| P
-  C -->|Reject| X[Close proposal without changing project]
+### Build & Test
+
+```powershell
+npm install
+npm run build
+npm test
 ```
 
-## How to interpret the plan
+### Install in Antigravity
 
-The product decisions apply to the personal desktop release. The technology choices, example thresholds and implementation techniques are proposals unless explicitly agreed. Both Windows and Docker isolation are required. Public distribution is a later goal.
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-antigravity.ps1
+```
 
-The first engineering milestone is to verify desktop integration on Windows. Confirm access to the actual monitored view, capture timing, browser handoff and isolation before claiming support. The environment observations in the blueprint describe the planning session only.
+This builds all packages and installs the native Antigravity plugin bundle (`plugin.json`, `mcp_config.json`, `hooks.json`, `skills/amirror/SKILL.md`, and `assets/logo.svg`) to `%USERPROFILE%\.gemini\config\plugins\amirror`. Pass `-Snapshot` to install a self-contained runtime snapshot under `%LOCALAPPDATA%\AMirrorAntigravity`.
+
+### Install in Codex Desktop
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-desktop.ps1
+```
+
+---
+
+## Verification Scripts
+
+| Script | What it verifies |
+| --- | --- |
+| `npm test` | Store (CAS + SQLite), Playwright recorder, diff-engine, and Windows AppContainer/Docker isolation unit tests |
+| `node scripts/verify-live-proxy.mjs` | Zero-touch loopback reverse proxy (`/__vcr_live.html`, Origin/Referer rewrite, multi `Set-Cookie`, redirects, 502 handling) |
+| `node scripts/verify-viewer.mjs <workspace>` | External history viewer, 50/50 split divider, viewports, launch expiry, and origin/auth checks |
+| `node scripts/verify-postai-preview.mjs <postai-dir>` | Sandboxed interactive preview, isolated in-memory API, and DB reset |
+| `node scripts/verify-fullstack.mjs <postai-dir>` | Full-stack shadow `server.js` + `src.jsx` preview, live API telemetry, crash isolation, and atomic multi-file apply/undo |
+| `node scripts/verify-source.mjs <postai-dir> --provider agy` | End-to-end live workbench with real AI proposals, isolated testing, reject, accept, reload, and byte-identical undo |
+
+---
+
+## Architecture & Planning Docs
+
+- [Product brief](PRODUCT-BRIEF.md)
+- [Engineering blueprint](ENGINEERING-BLUEPRINT.md)
+- [Implementation directives](IMPLEMENTATION.md)
+- [Setup and limits](docs/setup-and-limits.md)
+- [Capability matrix](docs/capability-matrix.md)

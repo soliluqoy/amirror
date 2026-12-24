@@ -44,6 +44,11 @@ async function ensureService(): Promise<void> {
   }
 }
 
+const args = process.argv.slice(2);
+const hostIdx = args.indexOf("--host");
+const explicitHost = hostIdx >= 0 ? String(args[hostIdx + 1] || "").toLowerCase() : "";
+const positionalEvent = args.find((a, i) => !a.startsWith("--") && (hostIdx < 0 || i !== hostIdx + 1));
+
 const rawStdin = await readStdin();
 let stdinJson: Record<string, unknown> = {};
 if (rawStdin.trim()) {
@@ -54,20 +59,81 @@ if (rawStdin.trim()) {
   }
 }
 
+const isAntigravity =
+  explicitHost === "antigravity" ||
+  (!explicitHost &&
+    ("hookEventName" in stdinJson || "conversationId" in stdinJson || "workspacePaths" in stdinJson));
+
 const hookEventName =
-  process.argv[2] ||
-  String(stdinJson.hook_event_name || stdinJson.event || process.env.HOOK_EVENT_NAME || "Unknown");
-const workspacePath =
-  String(stdinJson.cwd || stdinJson.workspace_path || process.env.PWD || process.cwd());
+  positionalEvent ||
+  String(
+    stdinJson.hookEventName ||
+      stdinJson.hook_event_name ||
+      stdinJson.event ||
+      process.env.HOOK_EVENT_NAME ||
+      "Unknown",
+  );
 
-await ensureService();
-const resp = await callLocalService("record_hook", {
-  hookEventName,
-  sessionId: stdinJson.session_id,
-  turnId: stdinJson.turn_id,
-  workspacePath,
-  toolName: stdinJson.tool_name,
-  raw: stdinJson,
-});
+const workspacePaths = Array.isArray(stdinJson.workspacePaths) ? stdinJson.workspacePaths : [];
+const workspacePath = String(
+  stdinJson.cwd ||
+    (typeof workspacePaths[0] === "string" ? workspacePaths[0] : "") ||
+    stdinJson.workspace_path ||
+    process.env.PWD ||
+    process.cwd(),
+);
 
-console.log(JSON.stringify({ ok: resp.ok, hookEventName, workspacePath }));
+const toolCall =
+  stdinJson.toolCall && typeof stdinJson.toolCall === "object"
+    ? (stdinJson.toolCall as Record<string, unknown>)
+    : undefined;
+const toolName =
+  (typeof toolCall?.name === "string" ? toolCall.name : undefined) ||
+  (typeof stdinJson.tool_name === "string" ? stdinJson.tool_name : undefined);
+
+const sessionId =
+  (typeof stdinJson.conversationId === "string" ? stdinJson.conversationId : undefined) ||
+  (typeof stdinJson.session_id === "string" ? stdinJson.session_id : undefined);
+
+const turnId =
+  stdinJson.stepIdx !== undefined
+    ? String(stdinJson.stepIdx)
+    : typeof stdinJson.turn_id === "string"
+      ? stdinJson.turn_id
+      : undefined;
+
+function emitHostOk() {
+  if (isAntigravity) {
+    // Antigravity parses stdout with strict protojson per event schema.
+    if (hookEventName === "PreToolUse") {
+      console.log(JSON.stringify({ decision: "allow" }));
+    } else {
+      console.log("{}");
+    }
+    return;
+  }
+  console.log(JSON.stringify({ continue: true }));
+}
+
+try {
+  await ensureService();
+  const resp = await callLocalService(
+    "record_hook",
+    {
+      hookEventName,
+      sessionId,
+      turnId,
+      workspacePath,
+      toolName,
+    },
+    { timeoutMs: 1500 },
+  );
+  if (!resp.ok) throw new Error(resp.error);
+  emitHostOk();
+} catch {
+  if (isAntigravity) {
+    emitHostOk();
+  } else {
+    console.error("AMirror could not record this event. Coding can continue.");
+  }
+}

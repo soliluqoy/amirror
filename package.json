@@ -12,7 +12,10 @@
     "test": "node --test packages/store/dist/store.test.js packages/recorder/dist/recorder.test.js packages/diff-engine/dist/diff-engine.test.js packages/isolation/dist/proposal-engine.test.js",
     "verify:phase1": "node scripts/verify-phase1.mjs",
     "verify:phase6": "node scripts/verify-phase6.mjs",
-    "verify:phase7": "node scripts/verify-phase7-e2e.mjs"
+    "verify:phase7": "node scripts/verify-phase7-e2e.mjs",
+    "viewer": "node scripts/viewer.mjs",
+    "verify:desktop": "node scripts/verify-desktop.mjs",
+    "verify:install": "node scripts/verify-install.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

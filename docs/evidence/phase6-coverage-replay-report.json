@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-24T19:30:38.893Z",
+  "timestamp": "2026-12-24T20:33:36.585Z",
   "appsTested": {
     "staticHtml": {
       "framework": "static-html",
@@ -54,19 +54,19 @@
       "route": "/",
       "viewport": "desktop (1280x800)",
       "status": "observed",
-      "checkpointId": "chk_c818ae3ec1f2"
+      "checkpointId": "chk_0d0027b78fd1"
     },
     {
       "route": "/pricing",
       "viewport": "desktop (1280x800)",
       "status": "observed",
-      "checkpointId": "chk_3b46aacd58ea"
+      "checkpointId": "chk_3b45b0638e32"
     },
     {
       "route": "/about",
       "viewport": "desktop (1280x800)",
       "status": "observed",
-      "checkpointId": "chk_a12fb4b9c031"
+      "checkpointId": "chk_243cfde8d215"
     },
     {
       "route": "/broken-route",
@@ -78,19 +78,19 @@
       "route": "/",
       "viewport": "tablet (768x1024)",
       "status": "observed",
-      "checkpointId": "chk_92e1d9473091"
+      "checkpointId": "chk_27e7e72a46bd"
     },
     {
       "route": "/pricing",
       "viewport": "tablet (768x1024)",
       "status": "observed",
-      "checkpointId": "chk_5f59f4c4ca48"
+      "checkpointId": "chk_c9c9be6dd433"
     },
     {
       "route": "/about",
       "viewport": "tablet (768x1024)",
       "status": "observed",
-      "checkpointId": "chk_5a585580ad26"
+      "checkpointId": "chk_0c278ab9769b"
     },
     {
       "route": "/broken-route",
@@ -102,19 +102,19 @@
       "route": "/",
       "viewport": "mobile (390x844)",
       "status": "observed",
-      "checkpointId": "chk_26d909eadecd"
+      "checkpointId": "chk_b748a025c8f4"
     },
     {
       "route": "/pricing",
       "viewport": "mobile (390x844)",
       "status": "observed",
-      "checkpointId": "chk_7538a1ca8ed3"
+      "checkpointId": "chk_80296fe98e05"
     },
     {
       "route": "/about",
       "viewport": "mobile (390x844)",
       "status": "observed",
-      "checkpointId": "chk_c9698828ae5f"
+      "checkpointId": "chk_568ddd13e72a"
     },
     {
       "route": "/broken-route",
@@ -137,7 +137,7 @@
   ],
   "historicalReplay": {
     "missingDependencyLabel": "Source saved · Preview unavailable",
-    "reconstructedCheckpointId": "recon_3cbbd4de5c72",
+    "reconstructedCheckpointId": "recon_a1fbac10efee",
     "reconstructedOrigin": "reconstructed",
     "originalRemainedSourceOnly": true
   },

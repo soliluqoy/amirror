@@ -1,0 +1,394 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>AMirror · __PROJECT_NAME__</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,-apple-system,sans-serif;background:#131619;color:#e9edf0;height:100dvh;display:flex;flex-direction:column;color-scheme:dark}
+header,footer,.row,.bar,#toast{display:flex;align-items:center;gap:10px}header,footer{padding:9px 16px}header{border-bottom:1px solid #30363c}
+strong{font-size:16px}small,#route,#note{color:#a8b4bc;font-size:13.5px}.grow{flex:1;min-width:0}#route,code,.clip{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button,textarea{font:inherit;font-size:13.5px;color:inherit;border:1px solid #3c444b;background:#22272c;border-radius:8px;padding:7px 12px;cursor:pointer}
+button:hover:enabled{background:#31383f;border-color:#545f69}button[aria-pressed=true],button.primary{background:#7cead0;color:#0e2520;border-color:transparent;font-weight:650}
+button.primary:hover:enabled{background:#a5f4df}
+button.danger{background:#2d1a1f;color:#ffb4be;border-color:#68333f}button.danger:hover:enabled{background:#43222a;border-color:#8f4657}
+button:disabled{opacity:.5;cursor:default}iframe{flex:1;width:100%;border:0;background:white}#labels{display:grid;grid-template-columns:1fr 1fr;border-bottom:1px solid #2b3136}
+.bar{padding:8px 16px;color:#bbc4ca;font-size:13.5px;min-height:46px}.bar b{color:white;font-size:14.5px;white-space:nowrap}.bar+.bar{border-left:4px solid #32383e}.dot{color:#7cead0;font-size:13px;font-weight:600}
+form{width:min(1200px,100%);margin:auto;display:grid;gap:8px}textarea{flex:1;cursor:text;background:#0d1013;resize:vertical;min-height:44px;padding:9px 12px}
+code{color:#8debd2;flex:1}#answer{max-height:14vh;overflow:auto;white-space:pre-wrap;font-size:13.5px;color:#d6ece5}footer{border-top:1px solid #30363c;background:#171b1f}#notice{margin:auto;padding:16px}
+[hidden]{display:none!important}button:focus-visible,textarea:focus-visible{outline:2px solid #7cead0;outline-offset:2px}
+@media(max-width:780px){.bar small,header strong{display:none}header,footer,.bar{padding:8px}.row,header{gap:6px;flex-wrap:wrap}button{padding:6px 10px}}
+dialog{width:min(860px,94vw);max-height:90dvh;background:#161a1e;color:inherit;border:1px solid #3e464d;border-radius:14px;padding:20px;box-shadow:0 20px 60px #0009}
+dialog::backdrop{background:#030608b0}dialog h2{font-size:18px;margin:0}dialog pre{font:13.5px/1.55 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;padding:9px 12px;margin:0}
+.minus{background:#3e1d25;color:#ffd6dc}.plus{background:#123429;color:#a9ffdb}
+#diff{max-height:44vh;overflow:auto;margin:14px 0;border:1px solid #2e353b;border-radius:10px}#diff strong{display:block;padding:8px 12px;background:#22282e;font:13px monospace}
+#reviewError{color:#ffb3a7;margin:6px 0}#items{display:flex;gap:6px;overflow:auto;max-width:34vw}
+#items button{white-space:nowrap;padding:5px 10px;font-size:13px}#items .pending{border-color:#537a72;color:#b8f7e6}#items .applied{color:#7cead0;border-color:#2a5c51}#items .rejected,#items .undone{opacity:.58}
+#stage{position:relative;flex:1;min-height:0}
+#work,#trial{height:100%;display:block}
+#trial{position:absolute;right:0;top:0;width:calc(50% - 2px);z-index:2}
+#testing{background:#16342f;flex-wrap:wrap;gap:6px;padding-block:6px}
+#pendingBar{background:#1c252b;flex-wrap:wrap;gap:6px;padding-block:6px}
+#testing button,#pendingBar button,#toast button{font-size:13px;padding:5px 10px}
+#trialStatus{font-size:13px;color:#b8ebe0}
+.badge{font-size:11.5px;padding:2px 8px;border-radius:999px;background:#1d252b;color:#8debd2;border:1px solid #334047;white-space:nowrap}
+.badge.fs{background:#2d2240;color:#d6b8ff;border-color:#5b4286}
+.badge.err{background:#3e1d25;color:#ffb4be;border-color:#783846}
+#toast{padding:8px 16px;background:#152c27;border-bottom:1px solid #2b5a50;font-size:13.5px}
+#toast.neutral{background:#21262c;border-bottom-color:#384048}
+#inspector{background:#101418;border-bottom:1px solid #2c343b;padding:8px 16px;max-height:22vh;overflow:auto;font:12.5px/1.5 Consolas,monospace}
+.log-row{display:flex;gap:10px;padding:2px 0;border-bottom:1px solid #1d2329}
+.log-row .ok{color:#7cead0}.log-row .bad{color:#ff9eaa}.log-row .meta{color:#8fa0ae;margin-left:auto}
+</style>
+<header><strong>AMirror</strong><span class="badge" id="providerBadge">__PROVIDER_LABEL__</span><span class="badge fs" id="fsBadge" hidden>Full-stack</span><span class="dot" id="status">Connecting…</span><span id="route" class="grow"></span>
+<div id="items" aria-label="Source changes"></div><button id="refresh" title="Reload original site">Reload</button><button id="live" aria-pressed="true">Browse &amp; edit</button><button id="history" aria-pressed="false">History</button></header>
+<div id="toast" role="status" aria-live="polite" hidden><span id="toastText" class="grow"></span><button id="toastDiff" hidden>Code diff</button><button id="quickUndo" class="danger" hidden>↩ Undo</button><button id="toastClose" aria-label="Dismiss notice">✕</button></div>
+<dialog id="review">
+<div class="row"><h2 id="heading" class="grow"></h2><span class="badge fs" id="reviewFsBadge" hidden>Backend + UI</span><button id="close">Close</button></div>
+<p id="instruction" style="margin:10px 0 4px"></p><small id="summary"></small>
+<div id="diff"></div><p id="reviewError" role="alert"></p>
+<div class="row"><small id="warning" class="grow"></small><button id="test" hidden>▶ Test on right</button><button id="reject" class="danger">✕ Discard</button><button id="accept" class="primary">✓ Accept &amp; apply</button><button id="undo" class="danger">↩ Undo change</button></div>
+</dialog>
+<div id="labels">
+<div class="bar"><b>Original</b><small>Browse here · untouched until you Accept</small></div>
+<div class="bar" id="selectBar"><b>Preview</b><small>Click any element to request a change</small><div id="layers" class="row" style="max-width:50%;overflow:auto"></div></div>
+<div class="bar" id="pendingBar" hidden><b id="pendingName"></b><span class="badge fs" id="pendingFs" hidden>Full-stack</span><span class="grow clip" id="pendingSummary"></span><button id="pendingTest" hidden>▶ Test live</button><button id="pendingDiff">Code diff</button><button id="pendingReject" class="danger">✕ Discard</button><button id="pendingAccept" class="primary">✓ Accept</button></div>
+<div class="bar" id="testing" hidden><b id="trialName"></b><span class="badge fs" id="trialFs" hidden>Full-stack</span><span class="grow clip" id="trialStatus"></span><button id="inspectorBtn" title="Inspect isolated API requests and errors">API: 0</button><button id="restart" title="Reset sample data and reload preview">↻ Reset</button><button id="verdict">Code diff</button><button id="quickReject" class="danger">✕ Discard</button><button id="quickAccept" class="primary">✓ Accept</button><button id="stop">Exit</button></div>
+</div>
+<div id="inspector" hidden></div>
+<p id="notice">Connecting to the local site…</p>
+<div id="stage"><iframe title="Live workbench" id="work" hidden></iframe><iframe title="Interactive test" id="trial" sandbox="allow-scripts" referrerpolicy="no-referrer" hidden></iframe></div><iframe title="History" id="past" hidden></iframe>
+<footer hidden><form>
+<div class="row"><code id="target"></code><button type="button" id="parent">Select parent</button><button type="button" id="remove" hidden>Remove edit</button><button type="button" id="copy" hidden>Copy CSS</button><button type="button" id="reset">Cancel (Esc)</button></div>
+<div id="answer" role="status" aria-live="polite" hidden></div>
+<div class="row"><textarea aria-label="Change request" placeholder="Describe the visual, functional, or backend change you want…" rows="1" required maxlength="2000"></textarea><button class="primary" id="ask">Ask __PROVIDER_LABEL__</button></div>
+<small id="note">Sends your request, selector and styles to a separate __PROVIDER_LABEL__ session. CSS previews stay in this tab. Ctrl + Enter to send.</small>
+</form></footer>
+<script type="module">
+const $=id=>document.getElementById(id),work=$("work"),past=$("past"),footer=document.querySelector("footer"),input=document.querySelector("textarea");
+const app="__APP_ORIGIN__";
+const sourceMode="__SOURCE_MODE__"==="true";
+const canTest="__TEST_MODE__"==="true";
+const fullStack="__FULLSTACK_MODE__"==="true";
+const aiLabel="__PROVIDER_LABEL__";
+let testing,building=false,trialTimer,toastItem;
+let apiEvents=[],errEvents=[];
+const trial=$("trial");
+const proposals=new Map();
+let route="",reviewing,writing=false;
+
+if(fullStack)$("fsBadge").hidden=false;
+
+function renderInspector(backendLogs=[]){
+  const errs=errEvents.length+apiEvents.filter(x=>x.status===0||x.status>=400).length+backendLogs.length;
+  $("inspectorBtn").textContent=errs?"API: "+apiEvents.length+" · "+errs+" err":"API: "+apiEvents.length;
+  $("inspectorBtn").className=errs?"danger":"";
+  if($("inspector").hidden)return;
+  const rows=[];
+  for(const e of errEvents)rows.push({cls:"bad",left:"JS ERROR",mid:e,right:""});
+  for(const b of backendLogs)rows.push({cls:"bad",left:"SERVER",mid:b,right:""});
+  for(const a of apiEvents.slice(-25).reverse()){
+    const bad=a.status===0||a.status>=400;
+    rows.push({cls:bad?"bad":"ok",left:a.method+" "+a.status,mid:a.path+(a.error?" ("+a.error+")":""),right:a.ms+"ms"});
+  }
+  $("inspector").replaceChildren();
+  if(!rows.length){
+    const d=document.createElement("div");d.className="log-row";d.textContent="No API requests or errors recorded yet in this test session.";
+    $("inspector").append(d);return;
+  }
+  for(const r of rows){
+    const row=document.createElement("div");row.className="log-row";
+    const s1=document.createElement("span");s1.className=r.cls;s1.textContent=r.left;
+    const s2=document.createElement("span");s2.textContent=r.mid;
+    const s3=document.createElement("span");s3.className="meta";s3.textContent=r.right;
+    row.append(s1,s2,s3);$("inspector").append(row);
+  }
+}
+$("inspectorBtn").onclick=async()=>{
+  $("inspector").hidden=!$("inspector").hidden;
+  if(!$("inspector").hidden){
+    try{const logs=await post("/test-logs");renderInspector(logs.backend||[])}
+    catch{renderInspector()}
+  }
+};
+
+function showToast(text,item=null,neutral=false){
+  toastItem=item;
+  $("toastText").textContent=text;
+  $("toast").className=neutral?"neutral":"";
+  $("toastDiff").hidden=!item;
+  $("quickUndo").hidden=!(item && item.state==="applied");
+  $("toast").hidden=false;
+}
+function hideToast(){$("toast").hidden=true;toastItem=null}
+$("toastClose").onclick=hideToast;
+$("toastDiff").onclick=()=>{if(toastItem)review(toastItem)};
+$("quickUndo").onclick=()=>{if(toastItem)applyDecision(toastItem,"undo")};
+
+function latestPending(){
+  let found=null;
+  for(const item of proposals.values())if(item.state==="pending")found=item;
+  return found;
+}
+function syncRightBar(){
+  if(testing){
+    $("testing").hidden=false;$("pendingBar").hidden=true;$("selectBar").hidden=true;
+    $("trialFs").hidden=!testing.touchesBackend;
+    return;
+  }
+  $("inspector").hidden=true;
+  const pendingItem=sourceMode?latestPending():null;
+  if(pendingItem && !selected){
+    $("testing").hidden=true;$("selectBar").hidden=true;$("pendingBar").hidden=false;
+    $("pendingName").textContent="#"+pendingItem.number+" Pending";
+    $("pendingFs").hidden=!pendingItem.touchesBackend;
+    $("pendingSummary").textContent=pendingItem.request;
+    $("pendingSummary").title=pendingItem.request;
+    $("pendingTest").hidden=!canTest;
+    return;
+  }
+  $("testing").hidden=true;$("pendingBar").hidden=true;$("selectBar").hidden=false;
+}
+function exitTest(){
+  testing=null;clearTimeout(trialTimer);trial.hidden=true;trial.removeAttribute("src");
+  apiEvents=[];errEvents=[];$("inspector").hidden=true;renderInspector();
+  syncRightBar();
+}
+function setBusyControls(disabled){
+  for(const id of ["test","accept","reject","restart","close","stop","quickAccept","quickReject","pendingTest","pendingAccept","pendingReject","quickUndo"])
+    if($(id))$(id).disabled=disabled;
+}
+async function runTest(item){
+  if(!item||building||writing)return;
+  building=true;
+  apiEvents=[];errEvents=[];renderInspector();
+  setBusyControls(true);
+  $("test").textContent="Building…";$("trialStatus").textContent="Starting isolated shadow server…";$("trialStatus").title="";
+  try{
+    const result=await post("/test",{id:item.id});
+    $("review").close();clear();send("reset");testing=item;
+    syncRightBar();
+    $("trialName").textContent="Testing #"+item.number;
+    trial.hidden=false;
+    const targetRoute=/^#\/[a-zA-Z0-9_/-]*$/.test(route)?route:/^#\/[a-zA-Z0-9_/-]*$/.test(item.route)?item.route:"#/";
+    trial.src=result.url+targetRoute;
+    clearTimeout(trialTimer);
+    trialTimer=setTimeout(()=>$("trialStatus").textContent="Still loading. Try Reset.",12000);
+  }catch(err){$("trialStatus").textContent=$("reviewError").textContent=err.message}
+  finally{
+    building=false;
+    setBusyControls(false);
+    $("test").textContent="▶ Test on right";
+  }
+}
+async function applyDecision(item,action){
+  if(!item||writing||building)return;
+  writing=true;setBusyControls(true);
+  try{
+    const updated=await post("/decision",{action,id:item.id});
+    if(testing)exitTest();
+    proposals.set(updated.id,updated);$("review").close();clear();send("reset");redraw();
+    if(action!=="reject")send("reload");
+    if(action==="accept"){
+      const restartNote=updated.touchesBackend?" (Backend file updated — restart your main backend server to pick up server.js changes.)":"";
+      showToast("✓ Applied #"+updated.number+" — "+updated.request.slice(0,80)+restartNote,updated,false);
+    }else if(action==="undo"){
+      showToast("↩ Undone #"+updated.number+" — original files restored.",updated,true);
+    }else{
+      showToast("Discarded #"+updated.number+" — no files were changed.",null,true);
+    }
+  }catch(err){
+    $("reviewError").textContent=err.message;
+    if(!$("review").open)showToast("Could not "+action+": "+err.message,item,true);
+  }finally{writing=false;setBusyControls(false)}
+}
+$("test").onclick=()=>runTest(reviewing);
+$("restart").onclick=()=>runTest(testing);
+$("verdict").onclick=()=>review(testing);
+$("quickAccept").onclick=()=>applyDecision(testing,"accept");
+$("quickReject").onclick=()=>applyDecision(testing,"reject");
+$("pendingTest").onclick=()=>runTest(latestPending());
+$("pendingDiff").onclick=()=>{const p=latestPending();if(p)review(p)};
+$("pendingAccept").onclick=()=>applyDecision(latestPending(),"accept");
+$("pendingReject").onclick=()=>applyDecision(latestPending(),"reject");
+$("stop").onclick=()=>{exitTest();post("/stop-test").catch(()=>{})};
+$("review").oncancel=e=>{if(building)e.preventDefault()};
+
+if(sourceMode){
+  document.querySelector("header strong").textContent="AMirror";
+  $("note").textContent=fullStack
+    ?"Supports UI + backend changes tested in an isolated shadow server with an in-memory DB. Nothing touches your files until you click Accept. Ctrl + Enter to send."
+    :"Proposals never touch your files until you click Accept. Ctrl + Enter to send.";
+  $("layers").hidden=true;
+}
+function redraw(){
+  if(!sourceMode)return;
+  $("items").replaceChildren();
+  layers=new Map();
+  for(const item of proposals.values()){
+    const button=document.createElement("button");
+    button.className=item.state;
+    button.textContent="#"+item.number+" "+({pending:"Review",applied:"Applied",rejected:"Rejected",undone:"Undone"})[item.state];
+    button.title=item.request+(item.touchesBackend?" [Full-stack]":"");button.onclick=()=>review(item);
+    $("items").append(button);
+    if(item.state==="pending" && item.route===route && Object.keys(item.styles).length)layers.set(item.selector,item.styles);
+  }
+  $("items").scrollLeft=$("items").scrollWidth;
+  send("restore",{layers:[...layers]});
+  syncRightBar();
+}
+function review(item){
+  reviewing=item;$("heading").textContent="Change #"+item.number+" · "+item.state;
+  $("reviewFsBadge").hidden=!item.touchesBackend;
+  $("instruction").textContent=item.request;
+  $("summary").textContent=item.selector+"  ·  "+(item.route||"/")+"  ·  "+item.reply;
+  $("diff").replaceChildren();
+  for(const edit of item.edits){
+    const file=document.createElement("strong");file.textContent=edit.file;
+    $("diff").append(file);
+    for(const [sign,kind,code] of [["− ","minus",edit.before],["+ ","plus",edit.after]]){
+      const pre=document.createElement("pre");pre.className=kind;
+      pre.textContent=code.split("\n").map(line=>sign+line).join("\n");$("diff").append(pre);
+    }
+  }
+  $("warning").textContent=item.state==="pending"?"Accept writes these exact edits and lets you Undo in one click.":item.state==="applied"?"Undo restores the exact previous file contents if unchanged since apply.":"No changes pending.";
+  $("reviewError").textContent="";
+  $("reject").hidden=$("accept").hidden=item.state!=="pending";
+  $("test").hidden=!canTest||item.state!=="pending"||item.id===testing?.id;
+  if(canTest && item.state==="pending"){
+    $("warning").textContent=item.touchesBackend
+      ?"Test both UI and modified backend live in an isolated shadow server (:memory: DB) before accepting."
+      :"Test live on the right with sample data first, or Accept directly (1-click Undo available after).";
+  }
+  $("undo").hidden=item.state!=="applied";
+  if(!$("review").open)$("review").showModal();
+}
+$("close").onclick=()=>$("review").close();
+for(const action of ["accept","reject","undo"])$(action).onclick=()=>applyDecision(reviewing,action);
+let token,selected,previous={},generation=0,pending=false,ready=false;
+const pages=new Map();
+let layers=new Map();
+function renderLayers(){
+  if(sourceMode){$("remove").hidden=$("copy").hidden=true;return}
+  $("layers").replaceChildren();
+  let i=0;
+  for(const [key] of layers){
+    const btn=document.createElement("button");btn.textContent=String(++i);btn.title=key;
+    btn.setAttribute("aria-label","Edit "+i+" "+key);
+    btn.setAttribute("aria-pressed",String(selected?.selector===key));
+    btn.style.cssText="padding:3px 9px;flex:none";
+    btn.onclick=()=>send("focus",{selector:key});
+    $("layers").append(btn);
+  }
+  $("remove").hidden=$("copy").hidden=!layers.has(selected?.selector);
+}
+const send=(type,extra={})=>work.contentWindow.postMessage({type,...extra},app);
+async function post(path,data={},key=token){
+  const res=await fetch(path,{method:"POST",headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},body:JSON.stringify(data),credentials:"omit",redirect:"error"});
+  if([409,422].includes(res.status))throw Error((await res.json()).error);
+  if(!res.ok)throw Error(res.status===403?"Start a new viewer to reconnect.":res.status===429?"Wait for the previous request.":"Request failed. Check the local "+aiLabel+" CLI and try again.");
+  return res.json();
+}
+function clear(){
+  selected=null;previous={};generation++;footer.hidden=true;input.value="";$("answer").hidden=true;renderLayers();syncRightBar();
+}
+function show(live){
+  $("stage").hidden=!live;
+  work.hidden=!live;past.hidden=live;$("labels").hidden=!live;$("refresh").hidden=!live;footer.hidden=!live||!selected;
+  if(!live)$("inspector").hidden=true;
+  $("live").setAttribute("aria-pressed",String(live));$("history").setAttribute("aria-pressed",String(!live));
+  if(!live&&!past.getAttribute("src"))past.src="/panel";
+}
+$("live").onclick=()=>show(true);$("history").onclick=()=>show(false);
+$("refresh").onclick=()=>send("reload");
+$("reset").onclick=()=>{clear();send("reset")};
+$("remove").onclick=()=>{layers.delete(selected.selector);send("remove",{selector:selected.selector});clear();send("reset")};
+$("parent").onclick=()=>send("parent");
+$("copy").onclick=async()=>{
+  const css=selected.selector+" {\n"+Object.entries(previous).map(([k,v])=>"  "+k+": "+v+";").join("\n")+"\n}";
+  try{await navigator.clipboard.writeText(css);$("copy").textContent="Copied";setTimeout(()=>$("copy").textContent="Copy CSS",1300)}
+  catch{$("answer").textContent=css;$("answer").hidden=false}
+};
+window.addEventListener("keydown",e=>{
+  if(e.key==="Escape" && !$("review").open && selected){clear();send("reset")}
+});
+function answer(msg){$("answer").hidden=false;$("answer").textContent=msg}
+input.onkeydown=e=>{if(e.key==="Enter"&&(e.ctrlKey||e.metaKey))document.querySelector("form").requestSubmit()};
+document.querySelector("form").onsubmit=async e=>{
+  e.preventDefault();if(!selected||pending||!input.value.trim())return;
+  const id=generation;pending=true;$("ask").disabled=true;input.readOnly=true;answer("Asking "+aiLabel+"…");
+  try{
+    const data=await post("/ask",{...selected,previous,route,request:input.value.trim()});
+    if(sourceMode){
+      proposals.set(data.id,data);redraw();
+      if(id===generation){input.value="";answer(data.reply);review(data)}
+      return;
+    }
+    if(id!==generation)return;
+    if(Object.keys(data.styles).length){
+      previous={...previous,...data.styles};layers.set(selected.selector,previous);renderLayers();send("preview",{selector:selected.selector,styles:previous});
+    }
+    answer(data.reply);input.value="";
+  }catch(err){if(id===generation)answer(err.message)}
+  finally{pending=false;$("ask").disabled=false;input.readOnly=false}
+};
+window.addEventListener("message",async e=>{
+  if(testing&&e.source===trial.contentWindow&&e.origin==="null"){
+    if(e.data?.type==="test-api"){
+      apiEvents.push({method:e.data.method,path:e.data.path,status:e.data.status,ms:e.data.ms,error:e.data.error});
+      if(apiEvents.length>60)apiEvents.shift();
+      renderInspector();
+      return;
+    }
+    if(["test-ready","test-error"].includes(e.data?.type)){
+      clearTimeout(trialTimer);
+      if(e.data.type==="test-ready"){
+        $("trialStatus").textContent=testing.touchesBackend?"Shadow backend · :memory: DB":"Interactive · Sample data";
+        $("trialStatus").title="";
+      }else{
+        const detail=typeof e.data.message==="string"&&e.data.message?e.data.message:"Runtime error";
+        errEvents.push(detail);
+        if(errEvents.length>20)errEvents.shift();
+        renderInspector();
+        $("trialStatus").textContent="Test error: "+detail.slice(0,80);$("trialStatus").title=detail;
+      }
+    }
+    return;
+  }
+  if(e.origin===app&&e.source===work.contentWindow){
+    const m=e.data;
+    if(m.type==="ready"){ready=true;$("notice").hidden=true;$("status").textContent="● Live"}
+    if(m.type==="unavailable"){$("notice").hidden=false;$("notice").textContent="Return to the local site to continue."}
+    if(m.type==="clear")clear();
+    if(m.type==="route"){
+      $("route").textContent=m.path;
+      route=m.path;
+      if(sourceMode){redraw();return}
+      if(!pages.has(m.path))pages.set(m.path,new Map());
+      layers=pages.get(m.path);renderLayers();send("restore",{layers:[...layers]});
+    }
+    if(m.type==="missing")$("status").textContent="Element unavailable";
+    if(m.type==="select"){
+      if(m.selector!==selected?.selector){clear();selected={selector:m.selector,tag:m.tag,text:m.text,styles:m.styles}}
+      previous=layers.get(m.selector)||{};renderLayers();syncRightBar();
+      $("target").textContent=m.selector+(m.text?" · \""+m.text.slice(0,40)+"\"":"");footer.hidden=false;input.focus();
+    }
+    return;
+  }
+  if(e.origin!==location.origin||e.source!==past.contentWindow||e.data?.jsonrpc!=="2.0")return;
+  const {id,method,params}=e.data;
+  const reply=msg=>past.contentWindow.postMessage({jsonrpc:"2.0",...msg},location.origin);
+  try{
+    if(method==="ui/notifications/initialized")return reply({method:"ui/notifications/tool-result",params:await post("/history")});
+    if(typeof id!=="number")return;
+    if(method==="ui/initialize")return reply({id,result:{protocolVersion:params.protocolVersion,hostCapabilities:{}}});
+    if(method==="tools/call"&&["vcr_timeline","vcr_compare"].includes(params.name))return reply({id,result:await post(params.name==="vcr_timeline"?"/history":"/compare",params.arguments)});
+  }catch(err){reply({id,error:{code:-32000,message:err.message}})}
+});
+try{
+  const link=location.hash.slice(1);history.replaceState(null,"","/");
+  token=link?(await post("/start",{},link)).token:sessionStorage.getItem("review.session");
+  if(!token)throw Error("Open the viewer using the local launcher.");
+  sessionStorage.setItem("review.session",token);
+  if(sourceMode){for(const item of await post("/proposals"))proposals.set(item.id,item);redraw()}
+  work.src=app+"/__vcr_live.html#"+location.origin;work.hidden=false;
+  setTimeout(()=>{if(!ready)$("notice").textContent="Live bridge unavailable. Check the dev server and reload."},8000);
+  setInterval(()=>post("/ping").catch(()=>$("status").textContent="Disconnected"),60000);
+}catch(err){$("notice").textContent=err.message}
+</script></html>

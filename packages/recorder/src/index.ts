@@ -31,6 +31,7 @@ export interface CaptureOptions {
   reuseSourceManifestHash?: string;
   isScan?: boolean;
   fullPageStitched?: boolean;
+  skipIfUnchangedFrom?: CheckpointRecord;
 }
 
 export interface CaptureOutcome {
@@ -245,8 +246,6 @@ export async function captureStablePageCheckpoint(
     warnings.push(...snap.warnings);
   }
 
-  const screenshotHash = store.putBlob(redactedPng, "frames");
-  const thumbnailHash = store.putBlob(thumbnailPng, "frames");
   const elementMapHash = store.putJsonBlob(
     {
       route: finalLayout.route,
@@ -257,6 +256,13 @@ export async function captureStablePageCheckpoint(
     "metadata",
   );
 
+  const previous = options.skipIfUnchangedFrom;
+  if (previous?.screenshotHash && previous.elementMapHash === elementMapHash && previous.appId === options.appId && previous.evidence?.url === finalLayout.url &&
+      comparePngTiles(store.cas.getBuffer(previous.screenshotHash), redactedPng).changedPixelRatio === 0) {
+    return { checkpoint: previous, latencyMs: Date.now() - startMs };
+  }
+  const screenshotHash = store.putBlob(redactedPng, "frames");
+  const thumbnailHash = store.putBlob(thumbnailPng, "frames");
   const evidence: EvidenceMetadata = {
     route: finalLayout.route,
     url: finalLayout.url,
@@ -333,12 +339,24 @@ async function extractPageDomSnapshot(
       return (clone.textContent || "").trim().replace(/\s+/g, " ").slice(0, maxLen);
     }
 
+    function structuralSelector(el: Element): string {
+      const path: string[] = [];
+      for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+        let index = 1;
+        for (let prev = cur.previousElementSibling; prev; prev = prev.previousElementSibling)
+          if (prev.tagName === cur.tagName) index++;
+        path.unshift(cur.tagName.toLowerCase() + ":nth-of-type(" + index + ")");
+      }
+      return path.join(" > ");
+    }
+
     const nodes = Array.from(
       document.querySelectorAll(
-        "[data-testid], button, a, input, select, h1, h2, h3, p, section, article, [role='dialog']",
+        "[data-testid], button, a, input, select, h1, h2, h3, p, section, article, header, footer, nav, main, aside, [role='dialog']",
       ),
     ).filter((el) => !isExcluded(el));
 
+    const seen = new Set<string>();
     const elements = nodes.slice(0, 250).map((el, idx) => {
       const r = el.getBoundingClientRect();
       const cs = window.getComputedStyle(el);
@@ -354,16 +372,16 @@ async function extractPageDomSnapshot(
         ancestorPath.unshift(label);
         cur = cur.parentElement;
       }
-      const selector = testId
-        ? `[data-testid="${testId}"]`
-        : domId
-          ? `#${domId}`
-          : `${el.tagName.toLowerCase()}:nth-of-type(${idx + 1})`;
+      const candidate = testId ? '[data-testid="' + CSS.escape(testId) + '"]' : domId ? "#" + CSS.escape(domId) : "";
+      const selector = candidate && document.querySelectorAll(candidate).length === 1 ? candidate : structuralSelector(el);
+      let nodeId = testId || domId || el.tagName.toLowerCase() + "-" + idx;
+      while (seen.has(nodeId)) nodeId += "-" + idx;
+      seen.add(nodeId);
       const prevSib = safeText(el.previousElementSibling, 40);
       const nextSib = safeText(el.nextElementSibling, 40);
 
       return {
-        nodeId: testId || domId || `${el.tagName.toLowerCase()}-${idx}`,
+        nodeId,
         tag: el.tagName.toLowerCase(),
         testId,
         domId,
@@ -394,7 +412,7 @@ async function extractPageDomSnapshot(
 
     return {
       route: location.pathname,
-      url: location.href,
+      url: location.origin + location.pathname,
       viewport: { width: window.innerWidth, height: window.innerHeight },
       deviceScaleFactor: window.devicePixelRatio || 1,
       scroll: { x: Math.round(window.scrollX), y: Math.round(window.scrollY) },

@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-24T19:32:25.257Z",
+  "timestamp": "2026-12-24T22:08:20.452Z",
   "zeroWritesBeforeApproval": true,
   "zeroWritesOnRejection": true,
   "runnersVerified": [
@@ -16,13 +16,13 @@
   "postApplyCaptureRetryWithoutReapply": true,
   "applyReceipt": {
     "operationId": "op-approve-final",
-    "proposalId": "prop_a33ea52c0b9c",
+    "proposalId": "prop_3194e5024ade",
     "projectId": "proj_p5",
     "appliedRevision": "6f71a2342157f4c6",
     "filesTouched": [
       "src/checkout.html"
     ],
     "gitIndexPreserved": true,
-    "appliedAt": "2026-12-24T19:32:25.247Z"
+    "appliedAt": "2026-12-24T22:08:20.439Z"
   }
 }

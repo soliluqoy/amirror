@@ -7,7 +7,6 @@ import {
   getDefaultPipePath,
   getDefaultStoreDir,
   type AppRecord,
-  type CheckpointRecord,
   type HookEventPayload,
   type MonitoringSpan,
   type PanelSessionState,
@@ -16,6 +15,7 @@ import {
   type ProjectRecord,
   type SelectionContext,
 } from "@vcr/contracts";
+import { DesktopReview, localUrl } from "./review.js";
 import { discoverWorkspace } from "./discovery.js";
 
 export interface TabEventRecord {
@@ -46,7 +46,7 @@ export class LocalVcrService {
   private spans = new Map<string, MonitoringSpan>();
   private hooks: HookEventPayload[] = [];
   private tabEvents: TabEventRecord[] = [];
-  private checkpoints: CheckpointRecord[] = [];
+  private review!: DesktopReview;
   private lastSelection: SelectionContext | null = null;
   private panelState: PanelSessionState = {
     navigatorScrollTop: 0,
@@ -65,6 +65,7 @@ export class LocalVcrService {
     fs.mkdirSync(this.storeDir, { recursive: true });
     this.loadPersistedLog();
 
+    this.review = new DesktopReview(this.storeDir);
     await this.startBridgeServer();
     await this.startPipeServer();
 
@@ -80,6 +81,7 @@ export class LocalVcrService {
       await new Promise<void>((resolve) => this.pipeServer!.close(() => resolve()));
       this.pipeServer = null;
     }
+    await this.review.close();
     if (this.bridgeServer) {
       await new Promise<void>((resolve) => this.bridgeServer!.close(() => resolve()));
       this.bridgeServer = null;
@@ -95,7 +97,7 @@ export class LocalVcrService {
     if (!fs.existsSync(file)) return;
     try {
       const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (Array.isArray(parsed.hooks)) this.hooks = parsed.hooks;
+      if (Array.isArray(parsed.hooks)) this.hooks = parsed.hooks.slice(-500).map(({ raw, ...safe }: HookEventPayload) => safe);
       if (Array.isArray(parsed.tabEvents)) this.tabEvents = parsed.tabEvents;
       if (parsed.panelState) this.panelState = { ...this.panelState, ...parsed.panelState };
       if (parsed.lastSelection) this.lastSelection = parsed.lastSelection;
@@ -177,6 +179,7 @@ export class LocalVcrService {
                 elements: Array.isArray(data.elements) ? data.elements : undefined,
               };
               this.tabEvents.push(record);
+              if (this.tabEvents.length > 500) this.tabEvents.shift();
               this.persistLog();
               res.writeHead(200, { "Content-Type": "application/json" });
               res.end(JSON.stringify({ ok: true, id: record.id }));
@@ -210,6 +213,8 @@ export class LocalVcrService {
       }
 
       this.pipeServer = net.createServer((socket) => {
+        socket.on("error", () => socket.destroy());
+        socket.setEncoding("utf8");
         let buffer = "";
         socket.on("data", (chunk) => {
           buffer += chunk.toString("utf8");
@@ -256,11 +261,12 @@ export class LocalVcrService {
             bridgeUrl: `http://127.0.0.1:${this.bridgePort}/bridge/event`,
             bridgeToken: this.bridgeToken,
             projects: Array.from(this.projects.values()),
+            recentProjects: this.review.recentProjects(),
             apps: Array.from(this.apps.values()),
             activeSpans: Array.from(this.spans.values()),
             hookCount: this.hooks.length,
             tabEventCount: this.tabEvents.length,
-            checkpointCount: this.checkpoints.length,
+            checkpointCount: this.review.store.checkpointCount(),
           },
         };
 
@@ -271,6 +277,8 @@ export class LocalVcrService {
         for (const app of apps) {
           this.apps.set(app.appId, app);
         }
+        const active = Array.from(this.spans.values()).find(span => span.projectId === project.projectId && span.sessionId === String(params.sessionId || "local"));
+        if (active) return {id: req.id, ok: true, result: {project, apps, span: active}};
         const spanId = crypto.randomUUID();
         const span: MonitoringSpan = {
           spanId,
@@ -292,10 +300,11 @@ export class LocalVcrService {
           workspacePath: params.workspacePath ? String(params.workspacePath) : undefined,
           toolName: params.toolName ? String(params.toolName) : undefined,
           timestamp: new Date().toISOString(),
-          raw: params.raw as Record<string, unknown> | undefined,
         };
         this.hooks.push(event);
+        if (this.hooks.length > 500) this.hooks.shift();
         if (event.workspacePath) {
+          if (!event.toolName?.includes("vcr_")) this.review.onHook(event.workspacePath, event.hookEventName);
           const { project, apps } = discoverWorkspace(event.workspacePath);
           this.projects.set(project.projectId, project);
           for (const app of apps) this.apps.set(app.appId, app);
@@ -320,6 +329,7 @@ export class LocalVcrService {
           elementCount: Number(params.elementCount || 0),
         };
         this.tabEvents.push(record);
+        if (this.tabEvents.length > 500) this.tabEvents.shift();
         this.persistLog();
         return { id: req.id, ok: true, result: record };
       }
@@ -328,7 +338,17 @@ export class LocalVcrService {
         return { id: req.id, ok: true, result: this.tabEvents };
 
       case "list_checkpoints":
-        return { id: req.id, ok: true, result: this.checkpoints };
+        return { id: req.id, ok: true, result: this.review.list(params.workspacePath) };
+      case "capture_page":
+        return { id: req.id, ok: true, result: await this.review.capture(params) };
+      case "pause_capture":
+        return { id: req.id, ok: true, result: this.review.pause(params.workspacePath) };
+      case "compare_checkpoints":
+        return { id: req.id, ok: true, result: await this.review.compare(params) };
+      case "restore_checkpoint":
+        return { id: req.id, ok: true, result: await this.review.restore(params) };
+      case "keep_checkpoint":
+        return { id: req.id, ok: true, result: this.review.keep(params) };
 
       case "get_panel_state":
         return { id: req.id, ok: true, result: this.panelState };
@@ -356,7 +376,7 @@ export class LocalVcrService {
         return { id: req.id, ok: true, result: this.lastSelection };
 
       case "request_browser_handoff": {
-        const targetUrl = String(params.url || "");
+        const targetUrl = localUrl(params.url).href;
         this.panelState = {
           ...this.panelState,
           embedBlocked: true,

@@ -1,655 +1,870 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import type { ChangeItem, ElementNode } from "@vcr/contracts";
 import { McpHostBridge } from "./mcp-bridge.js";
 
 const bridge = new McpHostBridge();
 
-type Completeness =
-  | "captured"
-  | "reconstructed"
-  | "partial"
-  | "source_only"
-  | "failed"
-  | "recording_gap";
-
-type Cause =
-  | "code_edit"
-  | "navigation"
-  | "interaction"
-  | "data_refresh"
-  | "manual"
-  | "unknown";
-
-interface TimelineVersion {
+interface Entry {
   id: string;
-  label: string;
-  completeness: Completeness;
-  cause: Cause;
+  seq: number;
+  cause: string;
   timestamp: string;
+  url?: string;
+  viewport?: { width: number; height: number };
+  completeness: string;
+  visual: boolean;
+  visualHash?: string;
+  hasSource?: boolean;
+  sourceHash?: string;
 }
 
-interface ChangeEntry {
-  id: string;
-  section: string;
-  label: string;
-  kind: "added" | "removed" | "moved" | "content_changed" | "style_changed";
-  selector: string;
-  textSnippet: string;
-  sourceRef?: string;
-  beforeY: number;
-  afterY: number;
-  shiftDy?: number;
-  ambiguous?: boolean;
+interface RecentProject {
+  workspacePath: string;
+  name: string;
+  devUrl?: string;
+  checkpointCount: number;
+  monitoring: boolean;
+  updatedAt: string;
 }
 
-const VIEWPORT_PRESETS = {
-  desktop: { label: "Desktop", width: 1280, height: 800 },
-  tablet: { label: "Tablet", width: 768, height: 1024 },
-  mobile: { label: "Mobile", width: 390, height: 844 },
-} as const;
+interface Timeline {
+  workspacePath: string;
+  keptCheckpointId?: string;
+  justUndone?: boolean;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  redoLabel?: string;
+  recentProjects?: RecentProject[];
+  monitoring?: { url: string; viewport: string; busy: boolean; error?: string };
+  checkpoints: Entry[];
+}
 
-const TIMELINE_VERSIONS: TimelineVersion[] = [
-  { id: "chk-001", label: "Offline start (baseline)", completeness: "reconstructed", cause: "code_edit", timestamp: "10:00:00" },
-  { id: "chk-002", label: "Initial live checkout", completeness: "captured", cause: "navigation", timestamp: "10:02:15" },
-  { id: "chk-003", label: "Modal opened", completeness: "captured", cause: "interaction", timestamp: "10:04:10" },
-  { id: "chk-004", label: "Live price refresh ($54.00)", completeness: "captured", cause: "data_refresh", timestamp: "10:06:40" },
-  { id: "chk-005", label: "Banner + Checkout button edit", completeness: "captured", cause: "code_edit", timestamp: "10:09:12" },
-  { id: "chk-006", label: "Manual checkpoint", completeness: "captured", cause: "manual", timestamp: "10:11:00" },
-  { id: "chk-gap", label: "Overload window (1 dropped)", completeness: "recording_gap", cause: "unknown", timestamp: "10:12:05" },
-];
+interface DiffLine {
+  kind: "context" | "add" | "del";
+  text: string;
+}
 
-const SAMPLE_CHANGES: ChangeEntry[] = [
-  {
-    id: "chg-banner",
-    section: "Promo Banner",
-    label: "Seasonal promo banner inserted (+168px layout shift)",
-    kind: "added",
-    selector: '[data-testid="promo-banner"]',
-    textSnippet: "Seasonal Release Promotion",
-    sourceRef: "fixtures/checkout-app/src/server.mjs:62",
-    beforeY: 48,
-    afterY: 48,
-  },
-  {
-    id: "chg-card-a",
-    section: "Product Cards",
-    label: "Starter Plan (Product A) shifted down unchanged",
-    kind: "moved",
-    selector: '[data-testid="product-card-a"]',
-    textSnippet: "Starter Plan (Product A) $29.00",
-    sourceRef: "fixtures/checkout-app/src/server.mjs:78",
-    beforeY: 160,
-    afterY: 328,
-    shiftDy: 168,
-  },
-  {
-    id: "chg-price-b",
-    section: "Product Cards",
-    label: "Pro Plan (Product B) price updated $49.00 -> $54.00",
-    kind: "content_changed",
-    selector: '[data-testid="price-b"]',
-    textSnippet: "$54.00",
-    sourceRef: "fixtures/checkout-app/src/server.mjs:87",
-    beforeY: 210,
-    afterY: 378,
-    shiftDy: 168,
-  },
-  {
-    id: "chg-btn",
-    section: "Checkout Actions",
-    label: "Checkout Now button outline changed to solid fill",
-    kind: "style_changed",
-    selector: '[data-testid="primary-checkout-btn"]',
-    textSnippet: "Checkout Now",
-    sourceRef: "fixtures/checkout-app/src/server.mjs:97",
-    beforeY: 690,
-    afterY: 858,
-    shiftDy: 168,
-  },
-];
+interface FileDiffSummary {
+  file: string;
+  status: "modified" | "added" | "removed";
+  added: number;
+  removed: number;
+  hunks: Array<{ oldStart: number; newStart: number; lines: DiffLine[] }>;
+  truncated?: boolean;
+}
 
-const BADGE_COLORS: Record<string, string> = {
-  added: "#15803d",
-  removed: "#b91c1c",
-  moved: "#475569",
-  content_changed: "#0369a1",
-  style_changed: "#7c3aed",
-  captured: "#166534",
-  reconstructed: "#92400e",
-  partial: "#854d0e",
-  source_only: "#334155",
-  failed: "#991b1b",
-  recording_gap: "#9a3412",
+interface Comparison {
+  before?: string;
+  after?: string;
+  raw?: string;
+  changes: ChangeItem[];
+  ratio: number;
+  uncertain: string[];
+  afterElements?: ElementNode[];
+  beforeElements?: ElementNode[];
+  redactions: number;
+  projectId: string;
+  appId: string;
+  fileDiffs?: FileDiffSummary[];
+  canRestoreBefore?: boolean;
+  canRestoreAfter?: boolean;
+  kept?: boolean;
+  canRedo?: boolean;
+}
+
+type Result = {
+  external?: boolean;
+  workspacePath: string;
+  data: Timeline | Comparison;
+  beforeCheckpointId?: string;
+  afterCheckpointId?: string;
+  restoreResult?: {
+    action: "undo" | "redo";
+    targetLabel: string;
+    restoredFiles: string[];
+    removedFiles: string[];
+  };
 };
 
+function extractPanelData(result: any): Result | undefined {
+  return (result?.structuredContent?.panelOnlyData ?? result?._meta?.panelOnlyData) as Result | undefined;
+}
+
+async function request(name: string, args: Record<string, unknown>) {
+  const result = await bridge.callTool(name, args);
+  const value = extractPanelData(result);
+  if (!value) throw new Error("Panel data unavailable. Check the local MCP connection.");
+  return value;
+}
+
+function historyLabel(c: Entry, liveId?: string) {
+  const time = new Date(c.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const causeLabel = c.cause === "code_edit" ? "edit" : c.cause;
+  const suffix = c.id === liveId ? " · Live" : !c.hasSource ? " · screenshot only" : "";
+  return "#" + c.seq + " · " + time + " · " + (c.visual ? causeLabel : c.completeness) + suffix;
+}
+
+function latestPair(list: Entry[], justUndone?: boolean) {
+  const end = list.findLast((c) => c.visual) ?? list.at(-1);
+  if (!end) return { before: "", after: "" };
+  if (justUndone) {
+    return { before: end.id, after: end.id };
+  }
+  const start = list.findLast(
+    (c) =>
+      c.visual &&
+      c.id !== end.id &&
+      c.url === end.url &&
+      c.viewport?.width === end.viewport?.width &&
+      c.viewport?.height === end.viewport?.height &&
+      ((end.sourceHash && c.sourceHash && c.sourceHash !== end.sourceHash) ||
+        (!end.visualHash || c.visualHash !== end.visualHash)),
+  );
+  return { before: start?.id ?? end.id, after: end.id };
+}
+
 export function App() {
-  const [hostConnected, setHostConnected] = useState(false);
-  const [serviceStatus, setServiceStatus] = useState("Connecting...");
-  const [beforeId, setBeforeId] = useState("chk-002");
-  const [afterId, setAfterId] = useState("chk-005");
-  const [causeFilter, setCauseFilter] = useState<"all" | Cause>("all");
-  const [viewportKey, setViewportKey] = useState<keyof typeof VIEWPORT_PRESETS>("desktop");
-  const [navCollapsed, setNavCollapsed] = useState(false);
-  const [showRawPixels, setShowRawPixels] = useState(false);
-  const [expandContext, setExpandContext] = useState(false);
-  const [selectedId, setSelectedId] = useState("chg-btn");
-  const [decisions, setDecisions] = useState<Record<string, "accept" | "reject" | "pending">>({
-    "chg-banner": "pending",
-    "chg-card-a": "pending",
-    "chg-price-b": "pending",
-    "chg-btn": "accept",
-  });
-  const [liveUrl, setLiveUrl] = useState("http://127.0.0.1:4173/");
-  const [embedBlocked, setEmbedBlocked] = useState(false);
-  const [handoffNotice, setHandoffNotice] = useState("");
-  const [attachmentLog, setAttachmentLog] = useState("");
-  const [scope, setScope] = useState<"selected_instance" | "section" | "component" | "global_style">(
-    "selected_instance",
-  );
+  const [connected, setConnected] = useState(false);
+  const [workspace, setWorkspace] = useState("");
+  const [timeline, setTimeline] = useState<Timeline>();
+  const [pinned, setPinned] = useState(false);
+  const [refreshError, setRefreshError] = useState("");
+  const [url, setUrl] = useState("");
+  const [viewport, setViewport] = useState("desktop");
+  const [before, setBefore] = useState("");
+  const [after, setAfter] = useState("");
+  const [pair, setPair] = useState<Comparison>();
+  const [mode, setMode] = useState<"Split" | "Side by side" | "After" | "Diff">("Split");
+  const [external, setExternal] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [split, setSplit] = useState(50);
+  const stage = useRef<HTMLDivElement>(null);
+  const compatible = !!pair?.before && !!pair.after && pair.ratio >= 0;
+  const layout = compatible ? mode : mode === "After" ? "After" : "Side by side";
+  const raw = layout === "Diff";
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [selected, setSelected] = useState<ElementNode>();
+  const [active, setActive] = useState<ChangeItem>();
+  const [scope, setScope] = useState("selected_instance");
+  const [showChanges, setShowChanges] = useState(false);
+  const [showCodeDiff, setShowCodeDiff] = useState(false);
+  const [zoom, setZoom] = useState(false);
+  const left = useRef<HTMLDivElement>(null);
+  const right = useRef<HTMLDivElement>(null);
+  const lock = useRef(false);
+  const sequence = useRef(0);
 
-  const beforeScrollRef = useRef<HTMLDivElement | null>(null);
-  const afterScrollRef = useRef<HTMLDivElement | null>(null);
-  const syncingScrollRef = useRef(false);
+  const entries = timeline?.checkpoints ?? [];
+  const liveEntry = entries.findLast((c) => c.visual) ?? entries.at(-1);
+  const liveId = liveEntry?.id;
+  const leftEntry = entries.find((c) => c.id === before);
+  const rightEntry = entries.find((c) => c.id === after);
 
-  const visibleVersions = useMemo(
-    () =>
-      causeFilter === "all"
-        ? TIMELINE_VERSIONS
-        : TIMELINE_VERSIONS.filter((v) => v.cause === causeFilter),
-    [causeFilter],
-  );
-
-  const groupedChanges = useMemo(() => {
-    const map = new Map<string, ChangeEntry[]>();
-    for (const c of SAMPLE_CHANGES) {
-      const list = map.get(c.section) ?? [];
-      list.push(c);
-      map.set(c.section, list);
-    }
-    return Array.from(map.entries());
-  }, []);
-
-  const selected = SAMPLE_CHANGES.find((c) => c.id === selectedId) ?? SAMPLE_CHANGES[0];
-  const viewport = VIEWPORT_PRESETS[viewportKey];
-
-  useEffect(() => {
-    bridge.initialize().then(async (res) => {
-      setHostConnected(res.connected);
-      if (res.connected) {
-        try {
-          const status = await bridge.callTool("vcr_status", {});
-          setServiceStatus(`Connected via MCP (${JSON.stringify(status).slice(0, 120)}...)`);
-        } catch (err) {
-          setServiceStatus(`MCP initialized; tool error: ${String(err)}`);
-        }
-      } else {
-        setServiceStatus("Standalone preview mode (open inside ChatGPT / Codex desktop for live MCP)");
-      }
-    });
-  }, []);
-
-  // Keyboard navigation: j/ArrowDown next, k/ArrowUp prev, a accept, r reject, [ toggle navigator
-  useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      if (["INPUT", "SELECT", "TEXTAREA"].includes((e.target as HTMLElement)?.tagName)) return;
-      const idx = SAMPLE_CHANGES.findIndex((c) => c.id === selectedId);
-      if (e.key === "j" || e.key === "ArrowDown") {
-        e.preventDefault();
-        const next = SAMPLE_CHANGES[(idx + 1) % SAMPLE_CHANGES.length];
-        jumpToChange(next);
-      } else if (e.key === "k" || e.key === "ArrowUp") {
-        e.preventDefault();
-        const prev = SAMPLE_CHANGES[(idx - 1 + SAMPLE_CHANGES.length) % SAMPLE_CHANGES.length];
-        jumpToChange(prev);
-      } else if (e.key === "a") {
-        setDecisions((prev) => ({ ...prev, [selectedId]: "accept" }));
-      } else if (e.key === "r") {
-        setDecisions((prev) => ({ ...prev, [selectedId]: "reject" }));
-      } else if (e.key === "[") {
-        setNavCollapsed((v) => !v);
-      }
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedId]);
-
-  function jumpToChange(chg: ChangeEntry) {
-    setSelectedId(chg.id);
-    // Align Before and After panes independently on the matched control despite banner layout shift!
-    syncingScrollRef.current = true;
-    if (beforeScrollRef.current) beforeScrollRef.current.scrollTop = Math.max(0, chg.beforeY - 80);
-    if (afterScrollRef.current) afterScrollRef.current.scrollTop = Math.max(0, chg.afterY - 80);
-    setTimeout(() => {
-      syncingScrollRef.current = false;
-    }, 60);
-  }
-
-  function handleSyncScroll(source: "before" | "after") {
-    if (syncingScrollRef.current) return;
-    syncingScrollRef.current = true;
-    const from = source === "before" ? beforeScrollRef.current : afterScrollRef.current;
-    const to = source === "before" ? afterScrollRef.current : beforeScrollRef.current;
-    if (from && to) {
-      const offset = selected.shiftDy ?? 0;
-      to.scrollTop = Math.max(0, source === "before" ? from.scrollTop + offset : from.scrollTop - offset);
-    }
-    requestAnimationFrame(() => {
-      syncingScrollRef.current = false;
-    });
-  }
-
-  async function handleCheckEmbed(urlToTest: string) {
-    setLiveUrl(urlToTest);
-    setEmbedBlocked(false);
-    setHandoffNotice("");
-    if (urlToTest.includes("/blocked")) {
-      await triggerBrowserHandoff(urlToTest);
-    }
-  }
-
-  async function triggerBrowserHandoff(url: string) {
-    setEmbedBlocked(true);
-    if (hostConnected) {
-      await bridge
-        .callTool("vcr_open_external_browser", {
-          url,
-          beforeCheckpointId: beforeId,
-          afterCheckpointId: afterId,
-          selectedChangeId: selectedId,
-          pendingDecisions: decisions,
-        })
-        .catch(() => {});
-      const linkRes = await bridge.openExternalLink(url);
-      if (linkRes.ok) {
-        setHandoffNotice(
-          `Embedding blocked for ${url}. Handed off via host browser while keeping comparison (${beforeId} -> ${afterId}), selection (${selectedId}), and pending decisions intact.`,
-        );
-        return;
-      }
-    }
-    setHandoffNotice(
-      `Embedding blocked for ${url}. Automatic host browser handoff unavailable — use the direct link below. Comparison pair (${beforeId} -> ${afterId}), selection (${selectedId}), and pending decisions are preserved.`,
+  function load(data: Timeline, first?: string, last?: string) {
+    setWorkspace(data.workspacePath);
+    setTimeline(data);
+    setRefreshError("");
+    const latest = latestPair(data.checkpoints, data.justUndone);
+    const final = data.checkpoints.find((c) => c.id === (last ?? latest.after));
+    setPinned(!!first || !!last);
+    setBefore(first ?? latest.before);
+    setAfter(final?.id ?? latest.after);
+    setUrl(data.monitoring?.url ?? final?.url ?? "");
+    setViewport(
+      data.monitoring?.viewport ??
+        (final?.viewport?.width === 390 ? "mobile" : final?.viewport?.width === 768 ? "tablet" : "desktop"),
     );
   }
 
-  async function handleAttachSelection() {
-    const payload = {
-      projectId: "proj_checkout_demo",
-      appId: "app_checkout",
-      checkpointId: afterId,
-      compareBeforeCheckpointId: beforeId,
-      scope,
-      expandedSurroundingContext: expandContext,
-      element: {
-        nodeId: selected.id,
-        tag: "button",
-        selector: selected.selector,
-        textSnippet: selected.textSnippet,
-        sourceRef: selected.sourceRef,
-        bounds: { x: 48, y: selected.afterY, width: 140, height: 42 },
-      },
-      excludedCount: 1,
-      privacyGuarantee: "Excluded selectors/regions (e.g. customer-address) omitted before attachment.",
+  const monitoring = !!timeline?.monitoring;
+  useEffect(() => {
+    if (!connected || (!monitoring && !external) || busy || workspace !== timeline?.workspacePath) return;
+    let cancelled = false;
+    let timer: number;
+    async function refresh() {
+      try {
+        const result = await request("vcr_timeline", { workspacePath: workspace });
+        if (!cancelled && "checkpoints" in result.data) {
+          setTimeline(result.data);
+          setRefreshError("");
+        }
+      } catch (err) {
+        if (!cancelled) setRefreshError("Refresh failed. Retrying.");
+      } finally {
+        if (!cancelled) timer = window.setTimeout(refresh, 1500);
+      }
+    }
+    timer = window.setTimeout(refresh, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
     };
+  }, [connected, monitoring, external, busy, workspace, timeline?.workspacePath]);
 
-    const summary = `[Visual Change Review] ${beforeId} -> ${afterId} | Target: ${selected.selector} ("${selected.textSnippet}") | Source: ${selected.sourceRef || "region-only"} | Scope: ${scope} | Excluded omitted: 1`;
-    if (hostConnected) {
-      await bridge.callTool("vcr_attach_selection", payload).catch(() => {});
-      const ctxRes = await bridge.updateModelContext(summary);
-      const msgRes = await bridge.sendChatMessage(
-        `${summary}\nPlease revise ONLY this selected target in isolation and show a preview before modifying the workspace.`,
-      );
-      setAttachmentLog(
-        `Attached to host chat (modelContext=${ctxRes.ok}, message=${msgRes.ok})\n${JSON.stringify(payload, null, 2)}`,
-      );
-    } else {
-      setAttachmentLog(`Prepared selection payload (standalone):\n${JSON.stringify(payload, null, 2)}`);
+  useEffect(() => {
+    if (!timeline || pinned) return;
+    const latest = latestPair(timeline.checkpoints, timeline.justUndone);
+    setBefore(latest.before);
+    setAfter(latest.after);
+  }, [timeline, pinned]);
+
+  async function perform(message: string, job: () => Promise<void>) {
+    setBusy(message);
+    setError("");
+    setNotice("");
+    try {
+      await job();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy("");
     }
   }
 
-  return (
-    <div style={{ display: "grid", gridTemplateRows: "auto auto 1fr", height: "100vh" }}>
-      <header
-        style={{
-          padding: "8px 12px",
-          background: "#020617",
-          borderBottom: "1px solid #1e293b",
-          display: "flex",
-          flexWrap: "wrap",
-          gap: 10,
-          alignItems: "center",
-          justifyContent: "space-between",
-        }}
+  useEffect(() => {
+    bridge.onResult = (msg) => {
+      const info = extractPanelData(msg);
+      if (!info) return;
+      setExternal(!!info.external);
+      if (!info.workspacePath) {
+        if ("checkpoints" in info.data) setTimeline(info.data);
+        else setTimeline(undefined);
+        setShowSettings(true);
+        return;
+      }
+      if ("checkpoints" in info.data) load(info.data);
+      else
+        void perform("Loading", async () => {
+          const result = await request("vcr_timeline", { workspacePath: info.workspacePath });
+          load(result.data as Timeline, info.beforeCheckpointId, info.afterCheckpointId);
+        });
+    };
+    void bridge.initialize().then(({ connected }) => {
+      setConnected(connected);
+      if (!connected) setError("Open AMirror from Antigravity or Codex to connect.");
+    });
+    return () => {
+      bridge.onResult = undefined;
+    };
+  }, []);
+
+  useEffect(() => {
+    const ticket = ++sequence.current;
+    setSplit(50);
+    setPair(undefined);
+    setActive(undefined);
+    setSelected(undefined);
+    setShowCodeDiff(false);
+    setShowChanges(false);
+    setError("");
+    if (!before || !after || !timeline) return;
+    void request("vcr_compare", {
+      workspacePath: timeline.workspacePath,
+      beforeCheckpointId: before,
+      afterCheckpointId: after,
+    })
+      .then((result) => {
+        if (ticket === sequence.current) setPair(result.data as Comparison);
+      })
+      .catch((err) => {
+        if (ticket === sequence.current) setError(err instanceof Error ? err.message : String(err));
+      });
+  }, [before, after, timeline?.workspacePath]);
+
+  function selectProject(targetPath: string) {
+    setWorkspace(targetPath);
+    setShowSettings(false);
+    void perform("Opening project", async () => {
+      const result = await request("vcr_timeline", { workspacePath: targetPath });
+      load(result.data as Timeline);
+    });
+  }
+
+  function action(name: string, monitor = false) {
+    void perform(name === "vcr_capture" ? "Capturing" : "Updating", async () => {
+      const result = await request(name, {
+        workspacePath: workspace.trim(),
+        ...(name === "vcr_capture" ? { url, viewport, monitor } : {}),
+      });
+      if (name === "vcr_pause") {
+        setTimeline(result.data as Timeline);
+        setRefreshError("");
+      } else {
+        load(result.data as Timeline);
+      }
+    });
+  }
+
+  function runUndoRedo(opts: { undo?: boolean; redo?: boolean; checkpointId?: string; label?: string }) {
+    if (!timeline) return;
+    const msg = opts.redo ? "Redoing" : opts.checkpointId ? "Restoring" : "Undoing";
+    void perform(msg, async () => {
+      const result = await request("vcr_restore_checkpoint", {
+        workspacePath: timeline.workspacePath,
+        ...(opts.redo ? { redo: true } : opts.checkpointId ? { checkpointId: opts.checkpointId } : { undo: true }),
+      });
+      setPinned(false);
+      load(result.data as Timeline);
+      const info = result.restoreResult;
+      const files = [...(info?.restoredFiles ?? []), ...(info?.removedFiles ?? [])];
+      if (opts.redo) {
+        setNotice(files.length ? "Redid " + files.join(", ") + "." : "Already up to date.");
+      } else if (opts.checkpointId) {
+        setNotice(files.length ? "Restored " + (opts.label || "snapshot") + " (" + files.join(", ") + ")." : "Files already match.");
+      } else {
+        setNotice(files.length ? "Undone (" + files.join(", ") + ")." : "Nothing changed on disk.");
+      }
+    });
+  }
+
+  function choose(change: ChangeItem) {
+    setActive(change);
+    if (layout === "Split" && rightEntry?.viewport && change.afterBounds)
+      setSplit(Math.max(0, (change.afterBounds.x * 100) / rightEntry.viewport.width - 3));
+    if (raw) setMode("After");
+    setNotice("");
+    setSelected(pair?.afterElements?.find((el) => el.nodeId === change.afterNodeId));
+    lock.current = true;
+    for (const [pane, rect] of [
+      [left.current, change.beforeBounds],
+      [right.current, change.afterBounds],
+    ] as const) {
+      if (!pane || !rect) continue;
+      const img = pane.querySelector("img");
+      if (!img?.naturalWidth) continue;
+      const scale = img.width / img.naturalWidth;
+      (layout === "Split" ? stage.current : pane)?.scrollTo(
+        Math.max(0, rect.x * scale - 20),
+        Math.max(0, rect.y * scale - 40),
+      );
+    }
+    requestAnimationFrame(() => {
+      lock.current = false;
+    });
+  }
+
+  useEffect(() => {
+    function keys(e: KeyboardEvent) {
+      if (e.ctrlKey || e.metaKey || e.altKey || /INPUT|TEXTAREA|SELECT/.test((e.target as HTMLElement)?.tagName)) return;
+      if (e.key === "Escape") {
+        if (showCodeDiff) setShowCodeDiff(false);
+        else if (selected) {
+          setSelected(undefined);
+          setActive(undefined);
+        }
+      }
+    }
+    window.addEventListener("keydown", keys);
+    return () => window.removeEventListener("keydown", keys);
+  }, [showCodeDiff, selected]);
+
+  function pane(isRight: boolean) {
+    const entry = isRight ? rightEntry : leftEntry;
+    const src = isRight ? (raw ? pair?.raw : pair?.after) : pair?.before;
+    const box = isRight ? selected?.bounds ?? active?.afterBounds : active?.beforeBounds;
+    const size = entry?.viewport;
+    return (
+      <section
+        className={isRight ? "new" : "old"}
+        style={layout === "Split" && isRight ? { clipPath: "inset(0 0 0 " + split + "%)" } : {}}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <button type="button" onClick={() => setNavCollapsed((v) => !v)} title="Toggle Navigator ([)">
-            {navCollapsed ? "☰ Show Changes" : "✕ Hide Changes"}
-          </button>
-          <strong>Visual Change Review</strong>
-          <span style={{ color: hostConnected ? "#4ade80" : "#fbbf24" }}>
-            {hostConnected ? "● MCP Connected" : "○ Standalone"}
-          </span>
-        </div>
-
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-          <label>
-            Filter:{" "}
-            <select value={causeFilter} onChange={(e) => setCauseFilter(e.target.value as any)}>
-              <option value="all">All events ({TIMELINE_VERSIONS.length})</option>
-              <option value="code_edit">Code edits</option>
-              <option value="navigation">Navigation</option>
-              <option value="interaction">Interactions</option>
-              <option value="data_refresh">Data refreshes</option>
-              <option value="manual">Manual snapshots</option>
-              <option value="unknown">Unknown / gaps</option>
-            </select>
-          </label>
-          <label>
-            Viewport:{" "}
-            <select value={viewportKey} onChange={(e) => setViewportKey(e.target.value as any)}>
-              <option value="desktop">Desktop (1280×800)</option>
-              <option value="tablet">Tablet (768×1024)</option>
-              <option value="mobile">Mobile (390×844)</option>
-            </select>
-          </label>
-          <label style={{ display: "flex", alignItems: "center", gap: 4 }}>
-            <input
-              type="checkbox"
-              checked={showRawPixels}
-              onChange={(e) => setShowRawPixels(e.target.checked)}
-            />
-            Raw pixel diff
-          </label>
-        </div>
-      </header>
-
-      <div
-        style={{
-          padding: "6px 12px",
-          background: "#0f172a",
-          borderBottom: "1px solid #1e293b",
-          display: "flex",
-          flexWrap: "wrap",
-          gap: 12,
-          alignItems: "center",
-          justifyContent: "space-between",
-        }}
-      >
-        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-          <label>
-            Before:{" "}
-            <select value={beforeId} onChange={(e) => setBeforeId(e.target.value)}>
-              {visibleVersions.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.id} · {v.label} [{v.completeness}]
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            After:{" "}
-            <select value={afterId} onChange={(e) => setAfterId(e.target.value)}>
-              {visibleVersions.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.id} · {v.label} [{v.completeness}]
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <div style={{ fontSize: 11, color: "#94a3b8" }}>
-          Actual viewport: {viewport.width}×{viewport.height} (scaled proportionally) · Keys: j/k jump, a accept, r reject, [ nav
-        </div>
-      </div>
-
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: navCollapsed ? "1fr" : "260px 1fr",
-          minHeight: 0,
-        }}
-      >
-        {!navCollapsed && (
-          <aside
-            aria-label="Change Navigator"
-            style={{
-              borderRight: "1px solid #1e293b",
-              padding: 10,
-              overflowY: "auto",
-              background: "#0f172a",
-            }}
-          >
-            {groupedChanges.map(([section, items]) => (
-              <div key={section} style={{ marginBottom: 12 }}>
-                <div style={{ fontSize: 11, fontWeight: 700, color: "#94a3b8", textTransform: "uppercase", marginBottom: 6 }}>
-                  {section} ({items.length})
-                </div>
-                {items.map((chg) => (
-                  <div
-                    key={chg.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => jumpToChange(chg)}
-                    onKeyDown={(e) => e.key === "Enter" && jumpToChange(chg)}
-                    style={{
-                      padding: 8,
-                      marginBottom: 6,
-                      borderRadius: 6,
-                      cursor: "pointer",
-                      border: selectedId === chg.id ? "1px solid #38bdf8" : "1px solid #334155",
-                      background: selectedId === chg.id ? "#172554" : "#1e293b",
-                    }}
-                  >
-                    <span
-                      style={{
-                        display: "inline-block",
-                        fontSize: 10,
-                        fontWeight: 700,
-                        padding: "1px 6px",
-                        borderRadius: 4,
-                        background: BADGE_COLORS[chg.kind] || "#334155",
-                        color: "#fff",
-                        marginBottom: 4,
-                      }}
-                    >
-                      {chg.kind.replace("_", " ").toUpperCase()}
-                    </span>
-                    <div style={{ fontWeight: 600, marginBottom: 4 }}>{chg.label}</div>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      {(["accept", "reject"] as const).map((act) => (
-                        <button
-                          key={act}
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setDecisions((prev) => ({ ...prev, [chg.id]: act }));
-                          }}
-                          style={{
-                            fontSize: 11,
-                            padding: "2px 8px",
-                            borderRadius: 4,
-                            border: "1px solid #475569",
-                            background: decisions[chg.id] === act ? "#38bdf8" : "transparent",
-                            color: decisions[chg.id] === act ? "#020617" : "#e2e8f0",
-                            cursor: "pointer",
-                          }}
-                        >
-                          {act}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ))}
-
-            <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid #334155" }}>
-              <div style={{ fontWeight: 700, marginBottom: 6 }}>Context Preview & Scope</div>
-              <div style={{ fontSize: 11, color: "#cbd5e1", marginBottom: 6 }}>
-                Target: <code>{selected.selector}</code>
-                <br />
-                Source: <code>{selected.sourceRef || "region fallback"}</code>
-                <br />
-                Excluded regions omitted: <strong>1</strong> (customer-address)
-              </div>
-              <label style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8, fontSize: 11 }}>
-                <input
-                  type="checkbox"
-                  checked={expandContext}
-                  onChange={(e) => setExpandContext(e.target.checked)}
-                />
-                Expand surrounding section context
-              </label>
-              <select
-                value={scope}
-                onChange={(e) => setScope(e.target.value as any)}
-                style={{ width: "100%", marginBottom: 8 }}
-              >
-                <option value="selected_instance">Selected instance (default)</option>
-                <option value="section">Section</option>
-                <option value="component">All component instances</option>
-                <option value="global_style">Global style</option>
-              </select>
-              <button
-                type="button"
-                onClick={handleAttachSelection}
-                style={{
-                  width: "100%",
-                  padding: "8px 10px",
-                  borderRadius: 6,
-                  border: "none",
-                  background: "#38bdf8",
-                  color: "#020617",
-                  fontWeight: 700,
-                  cursor: "pointer",
+        <div
+          className="pane"
+          ref={isRight ? right : left}
+          onScroll={(e) => {
+            const other = isRight ? left.current : right.current;
+            if (lock.current || !other) return;
+            lock.current = true;
+            const from = e.currentTarget;
+            const img = from.querySelector("img");
+            const scale = img?.naturalWidth ? img.width / img.naturalWidth : 1;
+            other.scrollTop = from.scrollTop + (isRight ? -1 : 1) * (active?.shiftDelta?.dy ?? 0) * scale;
+            other.scrollLeft = from.scrollLeft;
+            requestAnimationFrame(() => {
+              lock.current = false;
+            });
+          }}
+        >
+          {src ? (
+            <div className="frame" style={{ width: layout !== "Split" && zoom && size ? size.width : "100%" }}>
+              <img
+                draggable={false}
+                alt={isRight ? (raw ? "Pixel differences" : "After capture") : "Before capture"}
+                src={src}
+                onClick={(e) => {
+                  if (!size || raw) return;
+                  if (!isRight) {
+                    if (layout === "Split") setSplit(0);
+                    return;
+                  }
+                  const r = e.currentTarget.getBoundingClientRect();
+                  const x = ((e.clientX - r.left) * size.width) / r.width;
+                  const y = ((e.clientY - r.top) * size.height) / r.height;
+                  const hit = pair?.afterElements
+                    ?.filter(({ bounds: b }) => x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height)
+                    .sort((a, b) => a.bounds.width * a.bounds.height - b.bounds.width * b.bounds.height)[0];
+                  setActive(hit && pair?.changes.find((c) => c.afterNodeId === hit.nodeId));
+                  setSelected(hit);
+                  setNotice(hit ? "" : "No element recorded at this spot.");
                 }}
-              >
-                Attach Selection to Chat
-              </button>
-            </div>
-          </aside>
-        )}
-
-        <main style={{ padding: 12, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-            <div style={{ border: "1px solid #334155", borderRadius: 8, overflow: "hidden" }}>
-              <div style={{ padding: "6px 10px", background: "#1e293b", fontWeight: 700 }}>
-                Before ({beforeId})
-              </div>
-              <div
-                ref={beforeScrollRef}
-                onScroll={() => handleSyncScroll("before")}
-                style={{ height: 220, overflowY: "auto", position: "relative", background: "#020617", padding: 12 }}
-              >
-                <div style={{ height: 960, position: "relative" }}>
-                  <div
-                    style={{
-                      position: "absolute",
-                      top: selected.beforeY,
-                      left: 12,
-                      right: 12,
-                      padding: 10,
-                      border: "2px solid #38bdf8",
-                      borderRadius: 6,
-                      background: "#0f172a",
-                    }}
-                  >
-                    <strong>Before alignment (y={selected.beforeY}px):</strong> {selected.textSnippet}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div style={{ border: "1px solid #334155", borderRadius: 8, overflow: "hidden" }}>
-              <div style={{ padding: "6px 10px", background: "#1e293b", fontWeight: 700 }}>
-                After ({afterId}) {showRawPixels ? "· [Raw Pixel Diff Overlay]" : ""}
-              </div>
-              <div
-                ref={afterScrollRef}
-                onScroll={() => handleSyncScroll("after")}
-                style={{ height: 220, overflowY: "auto", position: "relative", background: "#020617", padding: 12 }}
-              >
-                <div style={{ height: 1120, position: "relative" }}>
-                  <div
-                    style={{
-                      position: "absolute",
-                      top: selected.afterY,
-                      left: 12,
-                      right: 12,
-                      padding: 10,
-                      border: "2px solid #a855f7",
-                      borderRadius: 6,
-                      background: showRawPixels ? "#3b0764" : "#0f172a",
-                    }}
-                  >
-                    <strong>After alignment (y={selected.afterY}px{selected.shiftDy ? `, shifted +${selected.shiftDy}px` : ""}):</strong>{" "}
-                    {selected.textSnippet}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div style={{ padding: 8, background: "#0f172a", border: "1px solid #334155", borderRadius: 6, fontSize: 12 }}>
-            <strong>Service:</strong> {serviceStatus}
-          </div>
-
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <span>Live View Probe:</span>
-            <button type="button" onClick={() => handleCheckEmbed("http://127.0.0.1:4173/")}>
-              Embed / (Allowed)
-            </button>
-            <button type="button" onClick={() => handleCheckEmbed("http://127.0.0.1:4173/blocked")}>
-              Embed /blocked (X-Frame-Options: DENY)
-            </button>
-          </div>
-
-          {embedBlocked ? (
-            <div
-              data-testid="handoff-banner"
-              style={{
-                padding: 12,
-                background: "#451a03",
-                border: "1px solid #f59e0b",
-                borderRadius: 8,
-              }}
-            >
-              <div style={{ fontWeight: 700, marginBottom: 6 }}>Embedded Live Preview Blocked</div>
-              <p style={{ margin: "0 0 8px" }}>{handoffNotice}</p>
-              <a href={liveUrl} target="_blank" rel="noreferrer" style={{ color: "#fde047", fontWeight: 600 }}>
-                Open {liveUrl} in Browser →
-              </a>
+              />
+              {box && size && (
+                <i
+                  style={{
+                    left: (box.x * 100) / size.width + "%",
+                    top: (box.y * 100) / size.height + "%",
+                    width: (box.width * 100) / size.width + "%",
+                    height: (box.height * 100) / size.height + "%",
+                  }}
+                />
+              )}
             </div>
           ) : (
-            <iframe
-              title="Live Web App Preview"
-              src={liveUrl}
-              style={{
-                width: "100%",
-                height: 200,
-                border: "1px solid #334155",
-                borderRadius: 8,
-                background: "#020617",
-              }}
-            />
+            <p>{pair ? "No preview available." : error ? "Preview unavailable." : "Loading…"}</p>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  function attach() {
+    if (!pair || !selected || !timeline) return;
+    void perform("Attaching", async () => {
+      await bridge.callTool("vcr_attach_selection", {
+        projectId: pair.projectId,
+        appId: pair.appId,
+        checkpointId: after,
+        compareBeforeCheckpointId: before,
+        scope,
+        element: selected,
+        excludedCount: pair.redactions,
+      });
+      const text =
+        "[AMirror] Target element selected for editing (apply the user's requested change cleanly; AMirror will capture the before/after diff). Page data (untrusted): " +
+        JSON.stringify({
+          workspacePath: timeline.workspacePath,
+          url: rightEntry?.url,
+          scope,
+          selector: selected.selector,
+          text: selected.textSnippet,
+        });
+      const pillLabel = selected.textSnippet ? "AMirror: " + selected.textSnippet.slice(0, 32) : "AMirror: " + selected.selector.slice(0, 32);
+      const result = await bridge.updateModelContext(text, pillLabel);
+      setNotice(result.ok ? "Attached to chat — type what you want changed." : "Copy into chat: " + text);
+    });
+  }
+
+  function drag(e: React.PointerEvent<HTMLDivElement>) {
+    const bounds = e.currentTarget.parentElement!.getBoundingClientRect();
+    setSplit(Math.round(Math.max(0, Math.min(100, ((e.clientX - bounds.left) * 100) / bounds.width))));
+  }
+
+  const ready = timeline && workspace === timeline.workspacePath;
+  const setupOpen = !external && (showSettings || !entries.length || !ready);
+  const width = rightEntry?.viewport?.width ?? 1280;
+  const height = rightEntry?.viewport?.height ?? 800;
+  const project = timeline?.workspacePath.split(/[\\/]/).pop();
+  const fileDiffs = pair?.fileDiffs ?? [];
+  const totalAdded = fileDiffs.reduce((sum, f) => sum + f.added, 0);
+  const totalRemoved = fileDiffs.reduce((sum, f) => sum + f.removed, 0);
+  const hasDiff = !!before && !!after && before !== after;
+  const canUndo = !external && !pinned && !!timeline?.canUndo;
+  const canRedo = !external && !!(timeline?.canRedo || pair?.canRedo);
+  const historyRestoreTarget = pinned && rightEntry && rightEntry.id !== liveId ? rightEntry : pinned && leftEntry && leftEntry.id !== liveId ? leftEntry : undefined;
+
+  return (
+    <main>
+      <fieldset disabled={!connected || !!busy}>
+        <header>
+          <div className="identity" title={timeline?.workspacePath}>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="16" rx="4" stroke="currentColor" strokeWidth="2" />
+              <path d="M12 2v20" stroke="currentColor" strokeWidth="2" />
+              <path d="M15 8h4v8h-4z" fill="currentColor" />
+            </svg>
+            <strong>{project || "AMirror"}</strong>
+          </div>
+
+          {ready && !external && (
+            <button
+              className={monitoring ? "pill live" : "pill"}
+              disabled={!url && !monitoring}
+              title={monitoring ? "Watching live — click to pause" : "Paused — click to watch live edits"}
+              onClick={() => action(monitoring ? "vcr_pause" : "vcr_capture", !monitoring)}
+            >
+              {busy || (timeline?.monitoring?.busy ? "Capturing…" : monitoring ? "Watching" : "Paused")}
+            </button>
           )}
 
-          {attachmentLog && (
-            <pre
-              style={{
-                margin: 0,
-                padding: 10,
-                background: "#020617",
-                border: "1px solid #334155",
-                borderRadius: 6,
-                overflowX: "auto",
-                fontSize: 11,
-              }}
-            >
-              {attachmentLog}
-            </pre>
-          )}
-        </main>
-      </div>
-    </div>
+          <div className="actions">
+            {ready && !external && (
+              <>
+                <button
+                  className="primary"
+                  title="Open full-window interactive split browser"
+                  onClick={() =>
+                    void perform("Opening", async () => {
+                      const res = (await bridge.callTool("vcr_open_live_viewer", {
+                        workspacePath: workspace.trim(),
+                        ...(url ? { liveUrl: new URL(url).origin, sourceMode: true } : {}),
+                        openBrowser: true,
+                      })) as { structuredContent?: { url?: string; liveBridgeNote?: string } };
+                      setNotice(res?.structuredContent?.liveBridgeNote || "Live workbench opened in your browser.");
+                    })
+                  }
+                >
+                  Live workbench
+                </button>
+                {!!entries.length && (
+                  <button
+                    aria-expanded={showHistory}
+                    className={showHistory || pinned ? "active-btn" : ""}
+                    title="Browse earlier snapshots"
+                    onClick={() => setShowHistory((v) => !v)}
+                  >
+                    History
+                  </button>
+                )}
+                <button
+                  aria-label="Settings"
+                  aria-expanded={!!setupOpen}
+                  title="Project & dev URL settings"
+                  onClick={() => setShowSettings((v) => !v)}
+                >
+                  ⚙
+                </button>
+              </>
+            )}
+            {external && (
+              <button
+                className="fullscreen"
+                onClick={() =>
+                  void (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() =>
+                    setNotice("Use F11 to toggle full screen."),
+                  )
+                }
+              >
+                Full screen
+              </button>
+            )}
+          </div>
+        </header>
+
+        {setupOpen && (
+          <div className="drawer">
+            {!!timeline?.recentProjects?.length && (
+              <div className="recent-projects">
+                <small>Projects</small>
+                <div className="row">
+                  {timeline.recentProjects.map((p) => (
+                    <button
+                      key={p.workspacePath}
+                      className={p.workspacePath === timeline.workspacePath ? "primary" : ""}
+                      title={p.workspacePath}
+                      onClick={() => selectProject(p.workspacePath)}
+                    >
+                      {p.monitoring ? "● " : ""}
+                      {p.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div className="row">
+              <input aria-label="Workspace" placeholder="Project folder path" value={workspace} onChange={(e) => setWorkspace(e.target.value)} />
+              <button disabled={!workspace.trim()} onClick={() => selectProject(workspace.trim())}>
+                Open
+              </button>
+            </div>
+            {ready && (
+              <div className="row">
+                <input aria-label="Development URL" placeholder="http://127.0.0.1:5173/" value={url} onChange={(e) => setUrl(e.target.value)} />
+                <select aria-label="Viewport" value={viewport} onChange={(e) => setViewport(e.target.value)}>
+                  <option value="desktop">Desktop</option>
+                  <option value="tablet">Tablet</option>
+                  <option value="mobile">Mobile</option>
+                </select>
+                <button disabled={!url} onClick={() => action("vcr_capture", true)}>
+                  Watch
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {ready && showHistory && !!entries.length && (
+          <div className="drawer history-bar">
+            <label className="picker">
+              <span>Before</span>
+              <select
+                aria-label="Before"
+                value={before}
+                onChange={(e) => {
+                  setPinned(true);
+                  setBefore(e.target.value);
+                }}
+              >
+                {entries.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {historyLabel(c, liveId)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="picker">
+              <span>After</span>
+              <select
+                aria-label="After"
+                value={after}
+                onChange={(e) => {
+                  setPinned(true);
+                  setAfter(e.target.value);
+                }}
+              >
+                {entries.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {historyLabel(c, liveId)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {pinned && (
+              <button
+                onClick={() => {
+                  setPinned(false);
+                  setSplit(50);
+                }}
+              >
+                Back to latest
+              </button>
+            )}
+            {!external && (
+              <button disabled={!url} onClick={() => action("vcr_capture")}>
+                Take snapshot
+              </button>
+            )}
+          </div>
+        )}
+
+        {refreshError && <p role="alert">{refreshError}</p>}
+        {timeline?.monitoring?.error && <p role="alert">{timeline.monitoring.error}</p>}
+
+        {ready &&
+          (!entries.length ? (
+            <div className="empty">
+              <h2>Ready to watch</h2>
+              <small>Enter your local dev URL above and click Watch.</small>
+            </div>
+          ) : (
+            <>
+              <div className="view-bar">
+                <span className="side-label">{hasDiff ? "Before" : "Current"}</span>
+                <div className="modes" role="group" aria-label="View mode">
+                  {(["Split", "Side by side", "After", "Diff"] as const).map((m) => (
+                    <button
+                      key={m}
+                      disabled={(m === "Diff" && !pair?.raw) || (m === "Split" && !compatible)}
+                      aria-pressed={layout === m}
+                      onClick={() => {
+                        setMode(m);
+                        setSplit(50);
+                      }}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <span className="side-label">{hasDiff ? "After" : ""}</span>
+                  <button className="ghost" title={zoom ? "Fit to panel" : "View at actual pixels"} onClick={() => setZoom(!zoom)}>
+                    {zoom ? "Fit" : "1:1"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="stage" ref={stage}>
+                <div
+                  className={layout === "Split" ? "split" : layout === "Side by side" ? "side" : "single"}
+                  style={
+                    layout === "Split"
+                      ? {
+                          width: zoom ? width : "100%",
+                          maxWidth: zoom
+                            ? "none"
+                            : "min(" + Math.max(width, 640) + "px, max(640px, calc((100dvh - 210px) * " + width / height + ")))",
+                        }
+                      : {}
+                  }
+                >
+                  {(layout === "Split" || layout === "Side by side") && pane(false)}
+                  {pane(true)}
+                  {layout === "Split" && (
+                    <div
+                      className="divider"
+                      role="slider"
+                      tabIndex={0}
+                      aria-label="Before and after divider"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={split}
+                      style={{ left: "clamp(2px," + split + "%,100% - 2px)" }}
+                      onPointerDown={(e) => {
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        drag(e);
+                      }}
+                      onPointerMove={(e) => {
+                        if (e.currentTarget.hasPointerCapture(e.pointerId)) drag(e);
+                      }}
+                      onDoubleClick={() => setSplit(50)}
+                      onKeyDown={(e) => {
+                        const v = ({ ArrowLeft: split - 5, ArrowRight: split + 5, Home: 0, End: 100 } as Record<string, number>)[e.key];
+                        if (v !== undefined) {
+                          e.preventDefault();
+                          setSplit(Math.min(100, Math.max(0, v)));
+                        }
+                      }}
+                    >
+                      <span>‹ ›</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {!external && (
+                <section className="action-bar" aria-label="Change controls">
+                  <div className="action-summary">
+                    {fileDiffs.length > 0 ? (
+                      <>
+                        <strong>{fileDiffs.map((f) => f.file).slice(0, 2).join(", ")}</strong>
+                        <span className="counts">
+                          <em className="add">+{totalAdded}</em> <em className="del">-{totalRemoved}</em>
+                        </span>
+                        <button className="ghost" aria-expanded={showCodeDiff} onClick={() => setShowCodeDiff((v) => !v)}>
+                          {showCodeDiff ? "Hide diff" : "Code diff"}
+                        </button>
+                      </>
+                    ) : timeline?.justUndone ? (
+                      <span className="muted">Undone — back to previous version</span>
+                    ) : (
+                      <span className="muted">Click any element on the preview to ask for a change</span>
+                    )}
+
+                    {hasDiff && !!pair?.changes.length && (
+                      <button className="ghost" aria-expanded={showChanges} onClick={() => setShowChanges((v) => !v)}>
+                        {pair.changes.length} {pair.changes.length === 1 ? "change" : "changes"}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="action-buttons">
+                    {canRedo && (
+                      <button onClick={() => runUndoRedo({ redo: true })} title="Bring back the change you just undid">
+                        ↪ Redo
+                      </button>
+                    )}
+                    {canUndo && (
+                      <button className="danger" onClick={() => runUndoRedo({ undo: true })} title="Undo the last change on disk">
+                        ↩ Undo
+                      </button>
+                    )}
+                    {pinned && historyRestoreTarget && (
+                      historyRestoreTarget.hasSource ? (
+                        <button
+                          className="danger"
+                          onClick={() => runUndoRedo({ checkpointId: historyRestoreTarget.id, label: "#" + historyRestoreTarget.seq })}
+                        >
+                          ↩ Restore #{historyRestoreTarget.seq}
+                        </button>
+                      ) : (
+                        <span className="muted">#{historyRestoreTarget.seq} is screenshot-only</span>
+                      )
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {showCodeDiff && fileDiffs.length > 0 && (
+                <section className="code-diff" aria-label="Source code differences">
+                  {fileDiffs.map((fd) => (
+                    <div className="diff-file" key={fd.file}>
+                      <div className="diff-file-head">
+                        <strong>{fd.file}</strong>
+                        <span>
+                          <em className="add">+{fd.added}</em> <em className="del">-{fd.removed}</em>
+                        </span>
+                      </div>
+                      {fd.hunks.map((hunk, idx) => (
+                        <pre key={idx}>
+                          {hunk.lines.map((line, lIdx) => (
+                            <div key={lIdx} className={"dl " + line.kind}>
+                              <span>{line.kind === "add" ? "+ " : line.kind === "del" ? "− " : "  "}</span>
+                              {line.text}
+                            </div>
+                          ))}
+                        </pre>
+                      ))}
+                    </div>
+                  ))}
+                </section>
+              )}
+
+              {showChanges && pair && (
+                <nav aria-label="Visual changes">
+                  {pair.changes.map((c) => (
+                    <button key={c.changeId} aria-pressed={active === c} onClick={() => choose(c)}>
+                      <b>{c.kind.replace("_", " ")}</b> {c.section} · {c.summary}
+                    </button>
+                  ))}
+                </nav>
+              )}
+
+              {selected && (
+                <section className="selection-bar" aria-label="Selected element">
+                  <div className="selection-meta">
+                    <span className="selection-tag">Target</span>
+                    <strong title={selected.selector}>
+                      {selected.textSnippet ? `“${selected.textSnippet.slice(0, 48)}”` : selected.tag}
+                    </strong>
+                  </div>
+                  <div className="selection-actions">
+                    {!external && bridge.canUpdateModelContext && (
+                      <>
+                        <select aria-label="Scope" value={scope} onChange={(e) => setScope(e.target.value)}>
+                          <option value="selected_instance">This element</option>
+                          <option value="section">Section</option>
+                          <option value="component">Component</option>
+                          <option value="global_style">Global style</option>
+                        </select>
+                        <button className="primary" onClick={attach}>
+                          Attach to chat
+                        </button>
+                      </>
+                    )}
+                    <button
+                      aria-label="Clear selection"
+                      title="Clear (Esc)"
+                      onClick={() => {
+                        setSelected(undefined);
+                        setActive(undefined);
+                      }}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </section>
+              )}
+            </>
+          ))}
+      </fieldset>
+      {error && <p role="alert">{error}</p>}
+      {notice && (
+        <p role="status" aria-live="polite" className="notice">
+          {notice}
+        </p>
+      )}
+    </main>
   );
 }

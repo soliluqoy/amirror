@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,15 +10,31 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import type { PipeRequest } from "@vcr/contracts";
 import { callLocalService } from "@vcr/service/client";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 const PANEL_HTML_PATH = path.join(REPO_ROOT, "packages", "panel-ui", "dist", "panel.html");
 const SERVICE_CLI_PATH = path.join(REPO_ROOT, "packages", "service", "dist", "cli.js");
+const VIEWER_SCRIPT_PATH = path.join(REPO_ROOT, "scripts", "viewer.mjs");
+const LIVE_FRAME_PATH = path.join(REPO_ROOT, "scripts", "live-frame.html");
 
 const PANEL_URI = "ui://vcr/panel.html";
 const PANEL_MIME = "text/html;profile=mcp-app";
+const activeViewers = new Set<ChildProcess>();
+
+function cleanupViewers() {
+  for (const child of activeViewers) {
+    try {
+      if (!child.killed && child.exitCode === null) child.kill();
+    } catch {
+      // best effort
+    }
+  }
+  activeViewers.clear();
+}
+process.on("exit", cleanupViewers);
 
 async function ensureLocalServiceRunning(): Promise<void> {
   try {
@@ -49,8 +65,212 @@ async function ensureLocalServiceRunning(): Promise<void> {
   }
 }
 
+async function service(method: PipeRequest["method"], args: Record<string, unknown> = {}) {
+  const response = await callLocalService(method, args, { timeoutMs: 55000 });
+  if (!response.ok) throw new Error(response.error || "Local service unavailable");
+  return response;
+}
+
+function isPostAiWorkspace(workspacePath: string): boolean {
+  try {
+    const pkgPath = path.join(workspacePath, "package.json");
+    if (!fs.existsSync(pkgPath)) return false;
+    return JSON.parse(fs.readFileSync(pkgPath, "utf8")).name === "postai-website";
+  } catch {
+    return false;
+  }
+}
+
+function checkLiveBridge(workspacePath: string): { present: boolean; path?: string } {
+  for (const rel of ["__vcr_live.html", path.join("public", "__vcr_live.html")]) {
+    const candidate = path.join(workspacePath, rel);
+    if (fs.existsSync(candidate)) return { present: true, path: candidate };
+  }
+  return { present: false };
+}
+
+async function launchViewer(args: {
+  workspacePath: string;
+  liveUrl?: string;
+  sourceMode?: boolean;
+  fullStack?: boolean;
+  interactivePreview?: boolean;
+  provider?: string;
+  openBrowser?: boolean;
+  installLiveBridge?: boolean;
+}): Promise<Record<string, unknown>> {
+  if (!fs.existsSync(VIEWER_SCRIPT_PATH)) {
+    throw new Error("External viewer script is not bundled in this runtime.");
+  }
+  const workspacePath = fs.realpathSync(args.workspacePath);
+  let bridge = checkLiveBridge(workspacePath);
+  if (args.liveUrl && args.installLiveBridge && !bridge.present && fs.existsSync(LIVE_FRAME_PATH)) {
+    const targetDir = fs.existsSync(path.join(workspacePath, "public")) && !fs.existsSync(path.join(workspacePath, "index.html"))
+      ? path.join(workspacePath, "public")
+      : workspacePath;
+    const targetPath = path.join(targetDir, "__vcr_live.html");
+    fs.copyFileSync(LIVE_FRAME_PATH, targetPath);
+    bridge = { present: true, path: targetPath };
+  }
+
+  const cliArgs = [VIEWER_SCRIPT_PATH, workspacePath, "--json"];
+  const liveOrigin = args.liveUrl ? new URL(args.liveUrl).origin : "";
+  if (liveOrigin) {
+    cliArgs.push("--live", liveOrigin);
+    if (args.sourceMode !== false) {
+      cliArgs.push("--source");
+      const enablePostai = args.interactivePreview ?? isPostAiWorkspace(workspacePath);
+      if (enablePostai && isPostAiWorkspace(workspacePath)) {
+        cliArgs.push("--postai-preview", "--fullstack");
+      } else if (args.fullStack) {
+        cliArgs.push("--fullstack");
+      }
+    }
+  }
+  const provider = String(args.provider || process.env.VCR_PROVIDER || "auto");
+  cliArgs.push("--provider", provider);
+  if (args.openBrowser !== false) {
+    cliArgs.push("--open");
+  }
+
+  const child = spawn(process.execPath, cliArgs, {
+    cwd: REPO_ROOT,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, VCR_PROVIDER: provider },
+  });
+  activeViewers.add(child);
+  child.once("exit", () => activeViewers.delete(child));
+
+  const info = await new Promise<Record<string, unknown>>((resolve, reject) => {
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      reject(new Error("Viewer startup timed out." + (stderr ? " " + stderr.trim() : "")));
+    }, 10000);
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < 4000) stderr += chunk;
+    });
+    child.stdout?.on("data", (chunk) => {
+      stdout += chunk;
+      const nl = stdout.indexOf("\n");
+      if (nl !== -1) {
+        const line = stdout.slice(0, nl).trim();
+        if (line.startsWith("{")) {
+          clearTimeout(timer);
+          try {
+            resolve(JSON.parse(line));
+          } catch (e) {
+            reject(e);
+          }
+        }
+      }
+    });
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Viewer exited early (code ${code ?? "null"}): ${stderr.trim() || "check local service"}`));
+    });
+  });
+
+  return {
+    ...info,
+    pid: child.pid,
+    zeroTouchProxy: !!args.liveUrl,
+  };
+}
+
+const reviewMethods = {
+  vcr_capture: "capture_page",
+  vcr_timeline: "list_checkpoints",
+  vcr_compare: "compare_checkpoints",
+  vcr_pause: "pause_capture",
+  vcr_keep_checkpoint: "keep_checkpoint",
+} as const;
+
+const workspace = { type: "string", description: "Absolute path of the local project being reviewed" };
+const reviewTools = [
+  {
+    name: "vcr_capture",
+    description:
+      "Capture a local HTTP dev page in a fresh Chromium session. Only pass monitor=true when the user requests follow-up captures after coding tools.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspacePath: workspace,
+        url: { type: "string" },
+        viewport: { type: "string", enum: ["desktop", "tablet", "mobile"] },
+        monitor: { type: "boolean" },
+      },
+      required: ["workspacePath", "url"],
+    },
+    _meta: { ui: { resourceUri: PANEL_URI } },
+  },
+  {
+    name: "vcr_timeline",
+    description: "List saved visual checkpoints for a project.",
+    inputSchema: { type: "object", properties: { workspacePath: workspace }, required: ["workspacePath"] },
+  },
+  {
+    name: "vcr_pause",
+    description: "Stop automatic recording for this project.",
+    inputSchema: { type: "object", properties: { workspacePath: workspace }, required: ["workspacePath"] },
+  },
+  {
+    name: "vcr_compare",
+    description: "Compare two recorded checkpoints and view their visual changes and source diffs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspacePath: workspace,
+        beforeCheckpointId: { type: "string" },
+        afterCheckpointId: { type: "string" },
+      },
+      required: ["workspacePath", "beforeCheckpointId", "afterCheckpointId"],
+    },
+    _meta: { ui: { resourceUri: PANEL_URI } },
+  },
+  {
+    name: "vcr_restore_checkpoint",
+    description:
+      "Restore workspace source files back to a saved checkpoint (1-click Undo) or redo the previous undo (redo=true), then refresh the preview.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspacePath: workspace,
+        checkpointId: { type: "string", description: "Optional target checkpoint ID to restore source files from." },
+        undo: { type: "boolean", description: "Set true to undo the most recent change." },
+        redo: { type: "boolean", description: "Set true to redo the last undone change." },
+        files: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional subset of relative file paths to restore.",
+        },
+      },
+      required: ["workspacePath"],
+    },
+  },
+  {
+    name: "vcr_keep_checkpoint",
+    description: "Mark a checkpoint as kept/accepted so it becomes the new baseline for future comparisons.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspacePath: workspace,
+        checkpointId: { type: "string" },
+      },
+      required: ["workspacePath"],
+    },
+  },
+];
+
 const server = new Server(
-  { name: "visual-change-review", version: "0.1.0" },
+  { name: "amirror", version: "0.4.0" },
   {
     capabilities: {
       tools: {},
@@ -63,8 +283,8 @@ server.setRequestHandler(ListResourcesRequestSchema, async () => ({
   resources: [
     {
       uri: PANEL_URI,
-      name: "Visual Change Review Panel",
-      description: "Side-by-side visual comparison and element selection canvas",
+      name: "AMirror Panel",
+      description: "Live split visual diff, code diff, Undo/Redo, and element selection canvas",
       mimeType: PANEL_MIME,
     },
   ],
@@ -76,7 +296,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
   }
   const html = fs.existsSync(PANEL_HTML_PATH)
     ? fs.readFileSync(PANEL_HTML_PATH, "utf8")
-    : "<html><body><h1>Visual Change Review Panel not built yet</h1></body></html>";
+    : "<html><body><h1>AMirror Panel not built yet</h1></body></html>";
 
   return {
     contents: [
@@ -87,10 +307,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
         _meta: {
           ui: {
             prefersBorder: true,
-            csp: {
-              connectDomains: ["http://127.0.0.1:*", "http://localhost:*"],
-              frameDomains: ["http://127.0.0.1:*", "http://localhost:*"],
-            },
+            csp: { connectDomains: [], frameDomains: [] },
           },
         },
       },
@@ -100,19 +317,63 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
+    ...reviewTools,
     {
       name: "vcr_open_panel",
       description:
-        "Open the Visual Change Review conversation panel to compare checkpoints, inspect live views, and select elements for isolated revision.",
+        "Open the AMirror interactive panel in the side pane or sidebar to watch live edits, inspect before/after diffs, Undo/Redo, and target elements.",
       inputSchema: {
         type: "object",
         properties: {
-          workspacePath: { type: "string", description: "Workspace root directory to monitor" },
+          workspacePath: workspace,
         },
       },
       _meta: {
         ui: { resourceUri: PANEL_URI },
+        "com.google.antigravity/ui": {
+          entrypoints: [
+            { type: "aux_pane", title: "AMirror", hideFloatingComposer: false },
+            { type: "global", title: "AMirror" },
+          ],
+        },
         "openai/ui": { resourceUri: PANEL_URI, surface: "conversation_panel" },
+      },
+    },
+    {
+      name: "vcr_open_live_viewer",
+      description:
+        "Launch the AMirror full-window interactive split workbench (original site untouched on the left, live mirror and isolated full-stack shadow preview with API inspector on the right).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          workspacePath: workspace,
+          liveUrl: {
+            type: "string",
+            description: "Optional loopback dev server origin (e.g. http://127.0.0.1:5173) for interactive split editing.",
+          },
+          sourceMode: {
+            type: "boolean",
+            description: "Enable numbered source-code edit proposals with diff review and Accept/Reject/Undo (default true when liveUrl is set).",
+          },
+          interactivePreview: {
+            type: "boolean",
+            description: "Enable isolated right-pane interactive preview testing before accepting (auto-enabled for PostAI workspaces).",
+          },
+          provider: {
+            type: "string",
+            enum: ["auto", "agy", "codex"],
+            description: "AI CLI provider for live edit proposals (default auto; uses Antigravity agy or Codex).",
+          },
+          openBrowser: {
+            type: "boolean",
+            description: "Open the private one-time local viewer link in the desktop browser (default true).",
+          },
+          installLiveBridge: {
+            type: "boolean",
+            description: "If __vcr_live.html is not yet present in the workspace, copy live-frame.html there.",
+          },
+        },
+        required: ["workspacePath"],
       },
     },
     {
@@ -179,72 +440,190 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 }));
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, arguments: args = {} } = request.params;
+  try {
+    return await handleTool(request.params);
+  } catch (err) {
+    return { isError: true, content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }] };
+  }
+});
+
+async function resolveWorkspacePath(explicit?: unknown): Promise<{
+  workspacePath: string;
+  recentProjects: Array<{
+    workspacePath: string;
+    name: string;
+    devUrl?: string;
+    checkpointCount: number;
+    monitoring: boolean;
+    updatedAt: string;
+  }>;
+}> {
+  const status = (await service("status")).result as {
+    recentProjects?: Array<{
+      workspacePath: string;
+      name: string;
+      devUrl?: string;
+      checkpointCount: number;
+      monitoring: boolean;
+      updatedAt: string;
+    }>;
+    projects?: Array<{ workspacePaths?: string[] }>;
+  };
+  const recentProjects = status.recentProjects ?? [];
+
+  if (typeof explicit === "string" && explicit.trim()) {
+    return { workspacePath: explicit.trim(), recentProjects };
+  }
+  if (process.env.VCR_DEFAULT_WORKSPACE && fs.existsSync(process.env.VCR_DEFAULT_WORKSPACE)) {
+    return { workspacePath: process.env.VCR_DEFAULT_WORKSPACE, recentProjects };
+  }
+  if (recentProjects.length > 0 && fs.existsSync(recentProjects[0].workspacePath)) {
+    return { workspacePath: recentProjects[0].workspacePath, recentProjects };
+  }
+  const fallback = status.projects?.at(-1)?.workspacePaths?.[0];
+  if (fallback && fs.existsSync(fallback)) {
+    return { workspacePath: fallback, recentProjects };
+  }
+  return { workspacePath: "", recentProjects };
+}
+
+async function handleTool(params: { name: string; arguments?: Record<string, unknown> }) {
+  const { name, arguments: args = {} } = params;
   await ensureLocalServiceRunning();
+
+  if (Object.hasOwn(reviewMethods, name)) {
+    const method = reviewMethods[name as keyof typeof reviewMethods];
+    const { result } = await service(method, args);
+    const data = result as any;
+    const summary =
+      name === "vcr_compare"
+        ? { changes: data.changes.length, pixelDiffRatio: data.ratio, uncertainMatches: data.uncertain.length }
+        : {
+            monitoring: !!data.monitoring,
+            checkpoints: data.checkpoints.map(({ id, seq, cause, timestamp, completeness }: any) => ({
+              id,
+              seq,
+              cause,
+              timestamp,
+              completeness,
+            })),
+          };
+    const panelOnlyData = {
+      workspacePath: args.workspacePath,
+      data,
+      beforeCheckpointId: args.beforeCheckpointId,
+      afterCheckpointId: args.afterCheckpointId,
+    };
+    return {
+      content: [{ type: "text", text: JSON.stringify(summary) }],
+      structuredContent: { panelOnlyData },
+      _meta: { panelOnlyData },
+    };
+  }
 
   switch (name) {
     case "vcr_open_panel": {
-      if (args.workspacePath) {
-        await callLocalService("register_project", {
-          workspacePath: String(args.workspacePath),
-        });
+      const { workspacePath, recentProjects } = await resolveWorkspacePath(args.workspacePath);
+      if (!workspacePath) {
+        const emptyData = { workspacePath: "", checkpoints: [], recentProjects };
+        const panelOnlyData = { workspacePath: "", data: emptyData };
+        return {
+          content: [{ type: "text", text: "AMirror ready. Choose a project or enter a project folder to start watching." }],
+          structuredContent: { panelOnlyData },
+          _meta: { ui: { resourceUri: PANEL_URI }, panelOnlyData },
+        };
       }
-      const status = await callLocalService("status");
-      const panelState = await callLocalService("get_panel_state");
-      // Keep raw/rich local service state in _meta (panel-only) and concise summary in content (model-visible)
+      const { result } = await service("list_checkpoints", { workspacePath });
+      const panelOnlyData = { workspacePath, data: result };
       return {
         content: [
           {
             type: "text",
-            text: `Visual Change Review panel ready. Active projects: ${
-              ((status.result as any)?.projects ?? []).length
-            }.`,
+            text:
+              "AMirror ready for " +
+              path.basename(workspacePath) +
+              ". Saved checkpoints: " +
+              (result as any).checkpoints.length +
+              ".",
           },
         ],
-        _meta: {
-          ui: { resourceUri: PANEL_URI },
-          panelOnlyData: {
-            service: status.result,
-            panelState: panelState.result,
-          },
+        structuredContent: { panelOnlyData },
+        _meta: { ui: { resourceUri: PANEL_URI }, panelOnlyData },
+      };
+    }
+
+    case "vcr_restore_checkpoint": {
+      const { result } = await service("restore_checkpoint", args);
+      const data = result as any;
+      const panelOnlyData = {
+        workspacePath: args.workspacePath,
+        data: data.timeline,
+        restoreResult: {
+          action: data.action,
+          targetLabel: data.targetLabel,
+          restoredFiles: data.restoredFiles,
+          removedFiles: data.removedFiles,
         },
+      };
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              action: data.action,
+              targetLabel: data.targetLabel,
+              restoredFiles: data.restoredFiles,
+              removedFiles: data.removedFiles,
+              restoredCheckpointId: data.restoredCheckpointId,
+            }),
+          },
+        ],
+        structuredContent: { panelOnlyData },
+        _meta: { panelOnlyData },
+      };
+    }
+
+    case "vcr_open_live_viewer": {
+      const { workspacePath } = await resolveWorkspacePath(args.workspacePath);
+      if (!workspacePath) throw new Error("Provide workspacePath to launch the live viewer.");
+      const info = await launchViewer({
+        workspacePath,
+        liveUrl: typeof args.liveUrl === "string" ? args.liveUrl : undefined,
+        sourceMode: typeof args.sourceMode === "boolean" ? args.sourceMode : undefined,
+        fullStack: typeof args.fullStack === "boolean" ? args.fullStack : undefined,
+        interactivePreview: typeof args.interactivePreview === "boolean" ? args.interactivePreview : undefined,
+        provider: typeof args.provider === "string" ? args.provider : undefined,
+        openBrowser: typeof args.openBrowser === "boolean" ? args.openBrowser : undefined,
+        installLiveBridge: typeof args.installLiveBridge === "boolean" ? args.installLiveBridge : undefined,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(info) }],
+        structuredContent: info,
       };
     }
 
     case "vcr_status": {
-      if (args.workspacePath) {
-        await callLocalService("register_project", {
-          workspacePath: String(args.workspacePath),
-        });
-      }
-      const status = await callLocalService("status");
-      const hooks = await callLocalService("list_hooks");
-      const tabEvents = await callLocalService("list_tab_events");
+      const registration = args.workspacePath ? ((await service("register_project", args)).result as any) : null;
+      const status = (await service("status")).result as any;
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify(
-              {
-                ok: status.ok,
-                projects: (status.result as any)?.projects ?? [],
-                apps: (status.result as any)?.apps ?? [],
-                hookCount: Array.isArray(hooks.result) ? hooks.result.length : 0,
-                tabEventCount: Array.isArray(tabEvents.result) ? tabEvents.result.length : 0,
-              },
-              null,
-              2,
-            ),
+            text: JSON.stringify({
+              ok: true,
+              projects: registration ? [registration.project] : status.projects ?? [],
+              apps: registration?.apps ?? [],
+              hookCount: status.hookCount,
+              tabEventCount: status.tabEventCount,
+              checkpointCount: status.checkpointCount,
+            }),
           },
         ],
-        _meta: {
-          panelOnlyRawStatus: status.result,
-        },
       };
     }
 
     case "vcr_record_hook": {
-      const res = await callLocalService("record_hook", {
+      const res = await service("record_hook", {
         hookEventName: args.hook_event_name,
         sessionId: args.session_id,
         turnId: args.turn_id,
@@ -257,7 +636,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case "vcr_attach_selection": {
-      const res = await callLocalService("attach_selection", args as Record<string, unknown>);
+      const res = await service("attach_selection", args as Record<string, unknown>);
       return {
         content: [
           {
@@ -274,13 +653,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     case "vcr_open_external_browser": {
-      await callLocalService("set_panel_state", {
+      await service("set_panel_state", {
         beforeCheckpointId: args.beforeCheckpointId,
         afterCheckpointId: args.afterCheckpointId,
         selectedChangeId: args.selectedChangeId,
         pendingDecisions: args.pendingDecisions,
       });
-      const res = await callLocalService("request_browser_handoff", { url: args.url });
+      const res = await service("request_browser_handoff", { url: args.url });
       return {
         content: [
           {
@@ -299,7 +678,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
-});
+}
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

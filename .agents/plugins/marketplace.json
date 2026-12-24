@@ -1,0 +1,20 @@
+{
+  "name": "vcr-local",
+  "interface": {
+    "displayName": "Visual Change Review (local)"
+  },
+  "plugins": [
+    {
+      "name": "visual-change-review",
+      "source": {
+        "source": "local",
+        "path": "./plugin"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

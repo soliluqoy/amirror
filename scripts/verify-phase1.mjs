@@ -113,6 +113,12 @@ try {
   });
   const statusResult = await mcpClient.callTool({ name: "vcr_status", arguments: {} });
   const parsedStatus = JSON.parse(statusResult.content[0].text);
+  const discovery = (await Promise.all([multiAppDir, nonGitDir].map(async workspacePath => {
+    const response = await mcpClient.callTool({name:"vcr_status", arguments:{workspacePath}});
+    return JSON.parse(response.content[0].text);
+  })));
+  parsedStatus.projects = discovery.flatMap(d => d.projects);
+  parsedStatus.apps = discovery.flatMap(d => d.apps);
 
   // Verify selection attachment
   const attachRes = await mcpClient.callTool({
@@ -229,6 +235,18 @@ try {
   // 5. Run dual isolation canary tests (Windows AppContainer + Docker)
   evidence.checks.isolation = await runDualIsolationCanaryTests();
 
+  const {windows, docker, dockerUnavailableSafeFail} = evidence.checks.isolation;
+  for (const runner of [windows, docker]) {
+    if (!runner.available || !runner.canEditCopy || !runner.blockedOriginalWrite ||
+      !runner.blockedExternalSecretRead || !runner.blockedProdNetwork || !runner.cleanedUpProcessesAndPorts)
+      throw new Error("Isolation verification failed for " + runner.backend);
+  }
+  if (!dockerUnavailableSafeFail.refusedUnsafeFallback) throw new Error("Unsafe fallback");
+  for (const [group, checks] of Object.entries(evidence.checks)) {
+    for (const [name, value] of Object.entries(checks)) {
+      if (value === false) throw new Error(group + "." + name + " failed");
+    }
+  }
   const outDir = path.join(REPO_ROOT, "docs", "evidence");
   fs.mkdirSync(outDir, { recursive: true });
   const outPath = path.join(outDir, "phase1-verification.json");
