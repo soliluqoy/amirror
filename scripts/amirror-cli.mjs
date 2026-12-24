@@ -43,8 +43,8 @@ Usage:
   amirror verify [workspace] --url <http://127.0.0.1:PORT> [--viewports desktop,mobile] [--json]
       Run closed-loop UI verification (console errors, network 4xx/5xx, overflow, broken media, layout shifts).
 
-  amirror pr-card [workspace] [--out <dir>] [--before <id>] [--after <id>]
-      Export a self-contained interactive Before/After HTML Visual PR Card and GitHub Markdown summary.
+  amirror pr-card [workspace] [--out <dir>] [--before <id>] [--after <id>] [--publish] [--cloud-url <url>]
+      Export a self-contained interactive Before/After HTML Visual PR Card and GitHub Markdown summary (optionally publishing live to Cloudflare R2).
 `);
 }
 
@@ -264,11 +264,13 @@ async function cmdVerify(args) {
 }
 
 async function cmdPrCard(args) {
-  const pos = args.filter((a, i) => !a.startsWith("--") && (i === 0 || !["--out", "--before", "--after"].includes(args[i - 1])));
+  const pos = args.filter((a, i) => !a.startsWith("--") && (i === 0 || !["--out", "--before", "--after", "--cloud-url"].includes(args[i - 1])));
   const workspacePath = path.resolve(pos[0] || process.cwd());
   const outDir = getFlag(args, "--out");
   const beforeId = getFlag(args, "--before");
   const afterId = getFlag(args, "--after");
+  const shouldPublish = args.includes("--publish");
+  const cloudUrl = getFlag(args, "--cloud-url");
 
   const callLocalService = await ensureServiceRunning();
   const tlRes = await callLocalService("list_checkpoints", { workspacePath }, { timeoutMs: 30000 });
@@ -290,7 +292,7 @@ async function cmdPrCard(args) {
   );
   if (!cmpRes.ok) throw new Error(cmpRes.error || "Comparison failed");
 
-  const { writePrEvidenceCard } = await import(pathToFileURL(path.join(ROOT, "scripts", "pr-card.mjs")).href);
+  const { writePrEvidenceCard, publishPrEvidenceCard } = await import(pathToFileURL(path.join(ROOT, "scripts", "pr-card.mjs")).href);
   const card = writePrEvidenceCard({
     workspacePath,
     beforeLabel: `#${beforeCp.seq}`,
@@ -298,7 +300,23 @@ async function cmdPrCard(args) {
     comparison: cmpRes.result,
     outDir,
   });
-  console.log(JSON.stringify({ htmlPath: card.htmlPath, markdownPath: card.markdownPath, changeCount: card.changeCount, fileDiffCount: card.fileDiffCount }, null, 2));
+  let published = null;
+  if (shouldPublish) {
+    published = await publishPrEvidenceCard(card, { cloudUrl });
+  }
+  console.log(
+    JSON.stringify(
+      {
+        htmlPath: card.htmlPath,
+        markdownPath: card.markdownPath,
+        changeCount: card.changeCount,
+        fileDiffCount: card.fileDiffCount,
+        ...(published ? { liveUrl: published.url, markdownUrl: published.markdownUrl, expiresAt: published.expiresAt } : {}),
+      },
+      null,
+      2,
+    ),
+  );
 }
 
 const [, , cmd, ...rest] = process.argv;

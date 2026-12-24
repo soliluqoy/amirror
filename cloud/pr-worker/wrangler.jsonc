@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "amirror-pr-cloud",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-24",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "r2_buckets": [
+    {
+      "binding": "PR_CARDS",
+      "bucket_name": "amirror-pr-cards"
+    }
+  ],
+  "vars": {
+    "DEFAULT_TTL_DAYS": "30",
+    "MAX_CARD_BYTES": "8388608"
+  }
+}

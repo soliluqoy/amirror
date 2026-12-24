@@ -437,7 +437,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "vcr_export_pr_card",
       description:
-        "Export a self-contained interactive Before/After HTML Visual PR Evidence Card and GitHub/GitLab Pull Request Markdown summary for a workspace.",
+        "Export a self-contained interactive Before/After HTML Visual PR Evidence Card and GitHub/GitLab Pull Request Markdown summary, optionally publishing it live to AMirror PR Cloud (Cloudflare R2).",
       inputSchema: {
         type: "object",
         properties: {
@@ -445,6 +445,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           beforeCheckpointId: { type: "string", description: "Optional baseline checkpoint ID (defaults to kept baseline or first checkpoint)." },
           afterCheckpointId: { type: "string", description: "Optional target checkpoint ID (defaults to latest checkpoint)." },
           outDir: { type: "string", description: "Optional output directory (defaults to <workspacePath>/.amirror-pr)." },
+          publish: { type: "boolean", description: "When true, uploads the interactive PR card to AMirror PR Cloud (Cloudflare R2) and returns a live shareable URL." },
+          cloudUrl: { type: "string", description: "Optional custom AMirror PR Cloud Worker URL." },
         },
         required: ["workspacePath"],
       },
@@ -723,9 +725,27 @@ async function handleTool(params: { name: string; arguments?: Record<string, unk
         comparison,
         outDir: typeof args.outDir === "string" ? args.outDir : undefined,
       });
+      const { html: _omitHtml, ...summaryCard } = card;
+      let published: Record<string, unknown> | undefined;
+      if (args.publish === true) {
+        published = await prMod.publishPrEvidenceCard(card, {
+          cloudUrl: typeof args.cloudUrl === "string" ? args.cloudUrl : undefined,
+        });
+      }
+      const payload = {
+        ...summaryCard,
+        ...(published
+          ? {
+              liveUrl: published.url,
+              markdownUrl: published.markdownUrl,
+              expiresAt: published.expiresAt,
+              markdown: published.markdown,
+            }
+          : {}),
+      };
       return {
-        content: [{ type: "text", text: JSON.stringify(card) }],
-        structuredContent: card,
+        content: [{ type: "text", text: JSON.stringify(payload) }],
+        structuredContent: payload,
       };
     }
 

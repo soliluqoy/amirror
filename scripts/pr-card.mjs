@@ -276,9 +276,68 @@ export function writePrEvidenceCard({
     outDir: targetDir,
     htmlPath,
     markdownPath,
+    html,
     markdown,
+    projectName,
+    beforeLabel,
+    afterLabel,
     changeCount: Array.isArray(comparison?.changes) ? comparison.changes.length : 0,
     fileDiffCount: Array.isArray(comparison?.fileDiffs) ? comparison.fileDiffs.length : 0,
     pixelDiffRatio: typeof comparison?.ratio === "number" ? comparison.ratio : -1,
+    verified: typeof verifyReport?.passed === "boolean" ? verifyReport.passed : undefined,
+  };
+}
+
+export const DEFAULT_PR_CLOUD_URL =
+  process.env.AMIRROR_CLOUD_URL || "https://amirror-pr-cloud.solehudinthehu.workers.dev";
+
+/**
+ * Publishes an exported PR Evidence Card to AMirror PR Cloud (Cloudflare Workers + R2)
+ * and updates amirror-pr-summary.md with the live clickable preview URL.
+ */
+export async function publishPrEvidenceCard(card, options = {}) {
+  const endpoint = String(options.cloudUrl || DEFAULT_PR_CLOUD_URL).replace(/\/+$/, "");
+  const token = options.token || process.env.AMIRROR_CLOUD_TOKEN || "";
+  const html = card.html || fs.readFileSync(card.htmlPath, "utf8");
+  const markdown = card.markdown || fs.readFileSync(card.markdownPath, "utf8");
+
+  const headers = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const res = await fetch(`${endpoint}/api/cards`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      html,
+      markdown,
+      projectName: card.projectName,
+      beforeLabel: card.beforeLabel,
+      afterLabel: card.afterLabel,
+      changeCount: card.changeCount,
+      fileDiffCount: card.fileDiffCount,
+      pixelDiffRatio: card.pixelDiffRatio,
+      verified: card.verified,
+      ...(typeof options.ttlDays === "number" ? { ttlDays: options.ttlDays } : {}),
+    }),
+    signal: AbortSignal.timeout(30000),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `PR Cloud publish failed (HTTP ${res.status})`);
+  }
+
+  if (card.markdownPath && typeof data.markdown === "string") {
+    fs.writeFileSync(card.markdownPath, data.markdown, "utf8");
+  }
+
+  return {
+    id: data.id,
+    url: data.url,
+    markdownUrl: data.markdownUrl,
+    metaUrl: data.metaUrl,
+    expiresAt: data.expiresAt,
+    deleteToken: data.deleteToken,
+    markdown: data.markdown,
   };
 }

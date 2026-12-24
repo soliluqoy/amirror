@@ -24,7 +24,7 @@ Use AMirror to inspect live visual and code diffs of local web apps, undo/redo e
    - Call `vcr_verify_ui` after making UI changes to check `desktop` and `mobile` viewports for console errors, failed network requests, horizontal overflow, broken images, empty interactive controls, and unintended layout shifts against the latest baseline.
 
 4. **Visual PR Evidence Card (`vcr_export_pr_card`)**
-   - Call `vcr_export_pr_card` with `workspacePath` to generate a self-contained interactive Before/After HTML slider (`amirror-pr-card.html`) and copy-paste-ready GitHub PR Markdown summary (`amirror-pr-summary.md`).
+   - Call `vcr_export_pr_card` with `workspacePath` to generate a self-contained interactive Before/After HTML slider (`amirror-pr-card.html`) and copy-paste-ready GitHub PR Markdown summary (`amirror-pr-summary.md`). Pass `publish: true` to host it live on AMirror PR Cloud (Cloudflare Workers + R2) and embed the shareable URL directly in the PR Markdown.
 
 ## Safety & Provenance
 

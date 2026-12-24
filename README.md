@@ -20,9 +20,9 @@ Watch local web apps as you edit, compare visual and line-level code diffs with 
   - **Left pane (Original):** Browsable local site, completely untouched until you click Accept.
   - **Right pane (Universal Full-Stack Shadow Sandbox)** ([scripts/shadow-preview.mjs](scripts/shadow-preview.mjs)): Works across Vite, Next.js, Cloudflare Workers, Node servers, Static HTML, and PostAI — runs modified frontend + backend in a disposable shadow server with ephemeral `:memory:` DB and a live **API & Error Inspector** (`API: N`).
   - **Direct Accept / Discard / 1-click Undo:** Atomic multi-file writes with stale-file conflict checks and byte-identical Undo.
-- **Closed-Loop Agent UI Verification (`vcr_verify_ui`) & Visual PR Evidence Cards (`vcr_export_pr_card`):**
+- **Closed-Loop Agent UI Verification (`vcr_verify_ui`) & Hosted Visual PR Evidence Cards (`vcr_export_pr_card`):**
   - Automated multi-viewport (`desktop` + `mobile`) audit for console errors, failed network requests, horizontal overflow, broken images, accessibility gaps, and baseline layout shifts.
-  - 1-click export of a self-contained interactive Before/After HTML slider and GitHub Pull Request Markdown summary.
+  - 1-click export of a self-contained interactive Before/After HTML slider and GitHub Pull Request Markdown summary — with optional live Cloudflare Workers + R2 publishing (`--publish` / `publish: true`) via [cloud/pr-worker](cloud/pr-worker/src/index.ts).
 - **Portable CLI (`amirror`) & Cross-Platform Isolation:**
   - `node scripts/amirror-cli.mjs init --host antigravity|claude|codex|cursor` configures any supported host without hardcoded paths (plus `--no-hooks` for public directory compliance).
   - Fail-closed native isolation across **Windows AppContainer**, **macOS Seatbelt**, **Linux Bubblewrap**, and **Docker**.
