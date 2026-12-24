@@ -1,6 +1,8 @@
-// Zero-dependency loopback reverse proxy that serves /__vcr_live.html on the same origin as a local dev server.
+// Zero-dependency loopback reverse proxy that serves /__vcr_live.html on the same origin as a local dev server
+// and tunnels WebSocket/HMR upgrades transparently for live hot-reload.
 import fs from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
@@ -253,6 +255,49 @@ export async function startLiveProxy(targetOrigin, options = {}) {
     } finally {
       res.off("close", onClose);
     }
+  });
+
+  const parsedUpstream = new URL(upstreamOrigin);
+  const upstreamHost = parsedUpstream.hostname;
+  const upstreamPort = Number(parsedUpstream.port);
+
+  // Transparent loopback WebSocket / HMR upgrade tunnel (Vite HMR, Next.js Fast Refresh, live reload)
+  server.on("upgrade", (req, clientSocket, head) => {
+    const rawUrl = req.url || "/";
+    const upstreamSocket = net.connect(upstreamPort, upstreamHost, () => {
+      const headerLines = [`${req.method || "GET"} ${rawUrl} HTTP/1.1`];
+      const rawHeaders = req.rawHeaders || [];
+      let sawHost = false;
+      for (let i = 0; i < rawHeaders.length; i += 2) {
+        const key = rawHeaders[i];
+        let val = rawHeaders[i + 1];
+        const low = key.toLowerCase();
+        if (low === "host") {
+          sawHost = true;
+          val = `${upstreamHost}:${upstreamPort}`;
+        } else if (low === "origin" && val.toLowerCase() === proxyOrigin.toLowerCase()) {
+          val = upstreamOrigin;
+        }
+        headerLines.push(`${key}: ${val}`);
+      }
+      if (!sawHost) headerLines.push(`Host: ${upstreamHost}:${upstreamPort}`);
+      upstreamSocket.write(headerLines.join("\r\n") + "\r\n\r\n");
+      if (head && head.length > 0) upstreamSocket.write(head);
+      clientSocket.pipe(upstreamSocket);
+      upstreamSocket.pipe(clientSocket);
+    });
+    const cleanup = () => {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+    };
+    upstreamSocket.on("error", cleanup);
+    clientSocket.on("error", cleanup);
+    upstreamSocket.on("close", () => {
+      if (!clientSocket.destroyed) clientSocket.end();
+    });
+    clientSocket.on("close", () => {
+      if (!upstreamSocket.destroyed) upstreamSocket.end();
+    });
   });
 
   await new Promise((resolve, reject) => {

@@ -1,7 +1,7 @@
 // Local history viewer with zero-touch live proxy, full-stack source review, and isolated preview.
 import {ask,normalizeProvider,providerLabel} from "./live-ask.mjs";
 import {reviewQueue} from "./source-edits.mjs";
-import {startPreview} from "./postai-preview.mjs";
+import {startShadowPreview} from "./shadow-preview.mjs";
 import {startLiveProxy} from "./live-proxy.mjs";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -41,7 +41,7 @@ const aiLabel=providerLabel(provider);
 const projectName=path.basename(workspacePath)||"Workspace";
 let asking=false;
 const sourceEnabled=!!liveTarget && process.argv.includes("--source");
-const canTest=sourceEnabled && process.argv.includes("--postai-preview");
+const canTest=sourceEnabled && (process.argv.includes("--shadow-preview") || process.argv.includes("--postai-preview") || !process.argv.includes("--no-shadow"));
 const fullStack=sourceEnabled && (process.argv.includes("--fullstack") || canTest);
 const queue=sourceEnabled ? reviewQueue(workspacePath, {fullStack}) : null;
 let preview,building=false,liveProxy;
@@ -180,9 +180,9 @@ const server = http.createServer(async (req, res) => {
       if(building)return send(429);
       building=true;
       try{
-        const candidate=await startPreview(workspacePath,queue.preview(ids.id),origin);
+        const candidate=await startShadowPreview(workspacePath,queue.preview(ids.id),origin);
         stopPreview();preview=candidate;
-        return send(200,JSON.stringify({url:preview.url}));
+        return send(200,JSON.stringify({url:preview.url,adapter:preview.adapter,adapterLabel:preview.adapterLabel}));
       }catch(error){return send(422,JSON.stringify({error:error.message.slice(0,500)}))}
       finally{building=false}
     }

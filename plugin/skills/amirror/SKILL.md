@@ -1,11 +1,11 @@
 ---
 name: amirror
-description: AMirror — watch local web apps live, compare visual and code diffs with 1-click Undo/Redo, or launch the zero-touch live split workbench with full-stack isolated backend+UI previews.
+description: AMirror — live split-screen full-stack sandbox, visual & code diff review, closed-loop UI verification, PR evidence cards, and 1-click Undo for local web apps.
 ---
 
 # AMirror
 
-Use AMirror to inspect live visual and code diffs of local web apps, undo/redo edits in one click, and test proposed frontend and backend changes safely in an isolated split workbench.
+Use AMirror to inspect live visual and code diffs of local web apps, undo/redo edits in one click, verify UI health automatically after edits, export interactive PR evidence cards, and test proposed frontend and backend changes safely in a universal full-stack shadow split workbench.
 
 ## Workflows
 
@@ -16,9 +16,15 @@ Use AMirror to inspect live visual and code diffs of local web apps, undo/redo e
 
 2. **Full-Window Live Split Workbench (`vcr_open_live_viewer`)**
    - Call `vcr_open_live_viewer` with `workspacePath` and `liveUrl` (e.g. `http://127.0.0.1:5173`).
-   - Uses a zero-touch loopback proxy (no helper files needed in the target repo):
-     - **Left pane (Original):** Real browsable site, untouched until you click Accept.
-     - **Right pane (Preview / Shadow Sandbox):** Click any element to propose UI or full-stack backend changes, click **Test live** to run modified frontend + backend in a disposable shadow server with an in-memory DB and live API/error inspector, then **Accept**, **Discard**, or **Undo**.
+   - Uses a zero-touch loopback proxy with WebSocket HMR passthrough and automatic React/Vue/Svelte component-to-source mapping:
+     - **Left pane (Original):** Real browsable site with live HMR, untouched until you click Accept.
+     - **Right pane (Preview / Universal Shadow Sandbox):** Click any element to see its exact component/source location and propose UI or full-stack backend changes, click **Test live** to run modified code in a disposable shadow server (Vite, Next.js, Cloudflare Workers, Node, Static) with an ephemeral `:memory:` DB and live API/error inspector, then **Accept**, **Discard**, or **Undo**.
+
+3. **Closed-Loop UI Self-Verification (`vcr_verify_ui`)**
+   - Call `vcr_verify_ui` after making UI changes to check `desktop` and `mobile` viewports for console errors, failed network requests, horizontal overflow, broken images, empty interactive controls, and unintended layout shifts against the latest baseline.
+
+4. **Visual PR Evidence Card (`vcr_export_pr_card`)**
+   - Call `vcr_export_pr_card` with `workspacePath` to generate a self-contained interactive Before/After HTML slider (`amirror-pr-card.html`) and copy-paste-ready GitHub PR Markdown summary (`amirror-pr-summary.md`).
 
 ## Safety & Provenance
 

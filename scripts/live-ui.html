@@ -166,8 +166,10 @@ async function runTest(item){
     syncRightBar();
     $("trialName").textContent="Testing #"+item.number;
     trial.hidden=false;
-    const targetRoute=/^#\/[a-zA-Z0-9_/-]*$/.test(route)?route:/^#\/[a-zA-Z0-9_/-]*$/.test(item.route)?item.route:"#/";
-    trial.src=result.url+targetRoute;
+    const isHashRoute=/^#\/[a-zA-Z0-9_/-]*$/.test(route)?route:/^#\/[a-zA-Z0-9_/-]*$/.test(item.route)?item.route:"";
+    const isPathRoute=!isHashRoute && /^\/[a-zA-Z0-9_/-]+$/.test(route)?route.slice(1):"";
+    trial.src=result.url+(isHashRoute||isPathRoute);
+    if(result.adapterLabel)$("trialStatus").textContent="Loading "+result.adapterLabel+"…";
     clearTimeout(trialTimer);
     trialTimer=setTimeout(()=>$("trialStatus").textContent="Still loading. Try Reset.",12000);
   }catch(err){$("trialStatus").textContent=$("reviewError").textContent=err.message}
@@ -365,9 +367,12 @@ window.addEventListener("message",async e=>{
     }
     if(m.type==="missing")$("status").textContent="Element unavailable";
     if(m.type==="select"){
-      if(m.selector!==selected?.selector){clear();selected={selector:m.selector,tag:m.tag,text:m.text,styles:m.styles}}
+      if(m.selector!==selected?.selector){clear();selected={selector:m.selector,tag:m.tag,text:m.text,styles:m.styles,...(m.sourceHint?{sourceHint:m.sourceHint}:{})}}
       previous=layers.get(m.selector)||{};renderLayers();syncRightBar();
-      $("target").textContent=m.selector+(m.text?" · \""+m.text.slice(0,40)+"\"":"");footer.hidden=false;input.focus();
+      const srcTag=m.sourceHint?.componentName
+        ?" <"+m.sourceHint.componentName+">"+(m.sourceHint.file?" ("+m.sourceHint.file.split("/").pop()+(m.sourceHint.line?":"+m.sourceHint.line:"")+")":"")
+        :(m.sourceHint?.file?" ("+m.sourceHint.file.split("/").pop()+(m.sourceHint.line?":"+m.sourceHint.line:"")+")":"");
+      $("target").textContent=m.selector+srcTag+(m.text?" · \""+m.text.slice(0,40)+"\"":"");footer.hidden=false;input.focus();
     }
     return;
   }

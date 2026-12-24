@@ -36,7 +36,11 @@ export type EditScope =
   | "component"
   | "global_style";
 
-export type IsolationBackend = "windows_appcontainer" | "docker";
+export type IsolationBackend =
+  | "windows_appcontainer"
+  | "macos_seatbelt"
+  | "linux_bwrap"
+  | "docker";
 
 export type CoverageStatus = "observed" | "missing" | "untested" | "failed";
 
@@ -273,6 +277,7 @@ export interface PipeRequest {
     | "compare_checkpoints"
     | "restore_checkpoint"
     | "keep_checkpoint"
+    | "verify_ui"
     | "get_panel_state"
     | "set_panel_state"
     | "attach_selection"

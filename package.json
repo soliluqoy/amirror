@@ -1,8 +1,13 @@
 {
   "name": "visual-change-review",
-  "version": "0.1.0",
+  "version": "0.5.0",
+  "description": "AMirror — live split-screen full-stack sandbox, visual & code diff time-machine, closed-loop UI verification, and PR evidence cards for AI coding agents.",
+  "license": "MIT",
   "private": true,
   "type": "module",
+  "bin": {
+    "amirror": "./scripts/amirror-cli.mjs"
+  },
   "workspaces": [
     "packages/*",
     "fixtures/checkout-app"
@@ -15,7 +20,8 @@
     "verify:phase7": "node scripts/verify-phase7-e2e.mjs",
     "viewer": "node scripts/viewer.mjs",
     "verify:desktop": "node scripts/verify-desktop.mjs",
-    "verify:install": "node scripts/verify-install.mjs"
+    "verify:install": "node scripts/verify-install.mjs",
+    "verify:upgrades": "node scripts/verify-upgrades.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

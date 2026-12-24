@@ -39,6 +39,55 @@ function outline(el,selected=false){
 function reset(){
   target="";send("clear");
 }
+function inspectSourceHint(cssSelector){
+  try{
+    const realEl=source?.querySelector(cssSelector);
+    if(!realEl)return null;
+    const hint={};
+    // 1. Explicit HTML data attributes
+    if(realEl.dataset?.source)hint.file=String(realEl.dataset.source).slice(0,200);
+    if(realEl.dataset?.component)hint.componentName=String(realEl.dataset.component).slice(0,80);
+    if(realEl.dataset?.testid)hint.testId=String(realEl.dataset.testid).slice(0,80);
+    // 2. React Fiber (_debugSource & component owner stack)
+    const fiberKey=Object.keys(realEl).find(k=>k.startsWith("__reactFiber$")||k.startsWith("__reactInternalInstance$"));
+    if(fiberKey){
+      let fiber=realEl[fiberKey];
+      const stack=[];
+      let guard=0;
+      while(fiber && guard++<40){
+        if(!hint.file && fiber._debugSource?.fileName){
+          hint.file=String(fiber._debugSource.fileName).replaceAll("\\","/").slice(0,260);
+          if(typeof fiber._debugSource.lineNumber==="number")hint.line=fiber._debugSource.lineNumber;
+          if(typeof fiber._debugSource.columnNumber==="number")hint.column=fiber._debugSource.columnNumber;
+        }
+        const t=fiber.type;
+        const name=typeof t==="function"?(t.displayName||t.name):(t&&typeof t==="object"?(t.displayName||t.render?.displayName||t.render?.name):"");
+        if(name && /^[A-Z]/.test(name) && stack[stack.length-1]!==name){
+          if(!hint.componentName)hint.componentName=name;
+          if(stack.length<6)stack.push(name);
+        }
+        fiber=fiber._debugOwner||fiber.return;
+      }
+      if(stack.length)hint.componentStack=stack.reverse();
+    }
+    // 3. Vue 3 (__vueParentComponent)
+    if(!hint.file && realEl.__vueParentComponent){
+      const comp=realEl.__vueParentComponent;
+      const f=comp.type?.__file;
+      if(typeof f==="string")hint.file=f.replaceAll("\\","/").slice(0,260);
+      const n=comp.type?.name||comp.type?.__name;
+      if(typeof n==="string" && !hint.componentName)hint.componentName=n.slice(0,80);
+    }
+    // 4. Svelte (__svelte_meta)
+    if(!hint.file && realEl.__svelte_meta?.loc?.file){
+      const loc=realEl.__svelte_meta.loc;
+      hint.file=String(loc.file).replaceAll("\\","/").slice(0,260);
+      if(typeof loc.line==="number")hint.line=loc.line+1;
+      if(typeof loc.char==="number")hint.column=loc.char+1;
+    }
+    return Object.keys(hint).length?hint:null;
+  }catch{return null}
+}
 function select(el) {
   if(!el || !mirror.body.contains(el)||el===mirror.body || el===highlight)return;
   const next=selector(el);
@@ -52,7 +101,8 @@ function select(el) {
     ?(el.getAttribute("aria-label")||el.getAttribute("placeholder")||"")
     :(el.innerText||el.getAttribute("aria-label")||"");
   const text=rawText.replace(/\s+/g," ").trim().slice(0,120);
-  send("select",{selector:target,tag:el.localName,text,styles});
+  const sourceHint=inspectSourceHint(target);
+  send("select",{selector:target,tag:el.localName,text,styles,...(sourceHint?{sourceHint}:{})});
 }
 function paint(){
   mirror.getElementById("vcr-proposal")?.remove();

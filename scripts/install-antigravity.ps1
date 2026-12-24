@@ -2,6 +2,7 @@
 param(
     [string]$PluginDir = (Join-Path $env:USERPROFILE '.gemini\config\plugins\amirror'),
     [switch]$Snapshot,
+    [switch]$NoHooks,
     [string]$SnapshotRoot = (Join-Path $env:LOCALAPPDATA 'AMirrorAntigravity'),
     [ValidateSet('agy', 'codex', 'auto')]
     [string]$Provider = 'agy'
@@ -36,7 +37,7 @@ try {
 
     $runtimeDir = $root
     if ($Snapshot) {
-        $runtimeDir = Join-Path $SnapshotRoot ('runtime-0.4.0-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $runtimeDir = Join-Path $SnapshotRoot ('runtime-0.5.0-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
         foreach ($file in 'package.json', 'package-lock.json', 'fixtures\checkout-app\package.json') {
             Copy-VcrFile $file $runtimeDir
         }
@@ -48,7 +49,7 @@ try {
                 Where-Object { $_.Name -match '\.(js|html)$' -and $_.Name -notmatch '\.test\.js$' } |
                 Copy-Item -Destination $dest -Force
         }
-        foreach ($scriptFile in 'viewer.mjs', 'live-ask.mjs', 'live-proxy.mjs', 'live-ui.html', 'live-frame.html', 'source-edits.mjs', 'postai-preview.mjs') {
+        foreach ($scriptFile in 'viewer.mjs', 'live-ask.mjs', 'live-proxy.mjs', 'live-ui.html', 'live-frame.html', 'source-edits.mjs', 'shadow-preview.mjs', 'postai-preview.mjs', 'pr-card.mjs', 'amirror-cli.mjs') {
             if (Test-Path -LiteralPath "$root\scripts\$scriptFile") {
                 Copy-VcrFile "scripts\$scriptFile" $runtimeDir
             }
@@ -79,13 +80,14 @@ try {
     $pluginManifest = [ordered]@{
         name             = 'amirror'
         displayName      = 'AMirror'
-        version          = '0.4.0'
-        description      = 'AMirror — live split-screen full-stack sandbox, visual and code diff review, isolated backend+UI previews, and 1-click Undo for local web apps.'
+        version          = '0.5.0'
+        description      = 'AMirror — live split-screen full-stack sandbox, visual and code diff review, closed-loop UI verification, PR evidence cards, and 1-click Undo.'
         logo             = 'assets/logo.svg'
         suggestedPrompts = @(
             'Open AMirror for this project and watch live changes',
             'Launch the AMirror live split workbench for my local dev server',
-            'Inspect the latest visual and code diff in AMirror'
+            'Run AMirror UI verification across desktop and mobile',
+            'Export an AMirror Visual PR Evidence Card for this workspace'
         )
     }
     Write-VcrJson "$PluginDir\plugin.json" $pluginManifest
@@ -131,7 +133,11 @@ try {
             )
         }
     }
-    Write-VcrJson "$PluginDir\hooks.json" $hooksConfig
+    if (-not $NoHooks) {
+        Write-VcrJson "$PluginDir\hooks.json" $hooksConfig
+    } elseif (Test-Path -LiteralPath "$PluginDir\hooks.json") {
+        Remove-Item -LiteralPath "$PluginDir\hooks.json" -Force
+    }
 
     $logoSvg = @'
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
@@ -145,15 +151,17 @@ try {
 
     Copy-Item -LiteralPath "$root\plugin\skills\amirror\SKILL.md" -Destination "$PluginDir\skills\amirror\SKILL.md" -Force
 
-    $readme = @'
+    $readme = @"
 # AMirror (Antigravity Plugin)
 
-Native Antigravity integration for **AMirror** (`C:\zsolusi\diff-plugin`):
+Native Antigravity integration for **AMirror** (``$runtimeDir``):
 
-- **Side pane & sidebar MCP App (`AMirror`)**: live before/after visual & code diff review, 1-click Undo/Redo, click-to-target chat attachment, and project switching.
-- **Full-Window Live Split Workbench (`vcr_open_live_viewer`)**: zero-touch live proxy with original site untouched on the left, selectable live mirror & isolated full-stack shadow preview (modified UI + backend with `:memory:` DB + live API/error inspector) on the right.
-- **Lifecycle Hooks**: automatically captures visual and source snapshots when watched workspaces are edited.
-'@
+- **Side pane & sidebar MCP App (``AMirror``)**: live before/after visual & code diff review, 1-click Undo/Redo, click-to-target chat attachment, and project switching.
+- **Full-Window Live Split Workbench (``vcr_open_live_viewer``)**: zero-touch loopback proxy with WebSocket HMR, exact React/Vue/Svelte component source mapping, original site untouched on the left, and universal full-stack shadow preview (Vite, Next.js, Cloudflare Workers, Node, Static) with API/error inspector on the right.
+- **Closed-Loop UI Verification (``vcr_verify_ui``)**: automated responsive audit for console errors, failed network requests, horizontal overflow, broken media, and baseline layout shifts.
+- **Visual PR Evidence Card (``vcr_export_pr_card``)**: exports a self-contained interactive Before/After HTML slider and GitHub PR Markdown summary.
+- **Lifecycle Hooks**: automatically captures visual and source snapshots when watched workspaces are edited (omit with ``-NoHooks`` for public-directory packaging).
+"@
     Write-Utf8NoBom "$PluginDir\README.md" $readme
 
     Write-Output "Installed AMirror plugin for Antigravity at $PluginDir (runtime: $runtimeDir, provider: $Provider)"

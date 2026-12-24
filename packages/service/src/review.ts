@@ -892,4 +892,309 @@ export class DesktopReview {
       canRedo: (this.redoStack.get(k)?.length ?? 0) > 0,
     };
   }
+
+  /**
+   * Closed-loop agent self-verification across responsive viewports:
+   * checks console/runtime errors, failed same-origin requests, horizontal overflow,
+   * broken media, empty interactive controls, and optional regression diff against baseline.
+   */
+  async verifyUi(args: Record<string, unknown>) {
+    const root = rootOf(args.workspacePath);
+    const url = localUrl(args.url);
+    const rawViewports = Array.isArray(args.viewports) && args.viewports.length > 0
+      ? args.viewports.map((v) => String(v))
+      : ["desktop", "mobile"];
+    const presets = rawViewports.map((name) => {
+      const preset = RESPONSIVE_PRESETS.find((p) => p.name === name);
+      if (!preset) throw new Error(`Unknown viewport preset: ${name}`);
+      return preset;
+    });
+    const compareToBaseline = args.compareToBaseline !== false;
+    const history = this.history(root);
+    const allIssues: Array<{
+      viewport: string;
+      severity: "error" | "warning";
+      category: "console" | "network" | "overflow" | "broken_media" | "a11y" | "blank_render" | "layout_shift";
+      message: string;
+      selector?: string;
+    }> = [];
+    const viewportReports: Array<{
+      viewport: string;
+      width: number;
+      height: number;
+      httpStatus: number;
+      consoleErrorCount: number;
+      networkErrorCount: number;
+      horizontalOverflowPx: number;
+      brokenImageCount: number;
+      emptyControlCount: number;
+      pixelDiffRatio?: number;
+      layoutShiftCount?: number;
+      semanticChangeCount?: number;
+    }> = [];
+
+    const browser = await chromium.launch({ timeout: 15000 });
+    try {
+      for (const preset of presets) {
+        const consoleErrors: string[] = [];
+        const networkErrors: Array<{ status: number; url: string; method: string }> = [];
+        const context = await browser.newContext({
+          viewport: { width: preset.width, height: preset.height },
+          serviceWorkers: "block",
+          acceptDownloads: false,
+        });
+        await context.route("**/*", async (route) => {
+          const request = route.request();
+          if (new URL(request.url()).origin !== url.origin || !["GET", "HEAD"].includes(request.method())) {
+            return route.abort();
+          }
+          try {
+            const response = await route.fetch({ maxRedirects: 0, timeout: 10000 });
+            if (response.status() >= 400) {
+              networkErrors.push({
+                status: response.status(),
+                url: new URL(request.url()).pathname,
+                method: request.method(),
+              });
+            }
+            await route.fulfill({ response });
+          } catch {
+            await route.abort().catch(() => {});
+          }
+        });
+        await context.routeWebSocket("**/*", (socket) => socket.close());
+        const page = await context.newPage();
+        page.setDefaultTimeout(12000);
+        page.on("console", (msg) => {
+          if (msg.type() === "error") consoleErrors.push(msg.text().slice(0, 240));
+        });
+        page.on("pageerror", (err) => {
+          consoleErrors.push(String(err?.message || err).slice(0, 240));
+        });
+
+        const response = await page.goto(url.href, { waitUntil: "load" });
+        const httpStatus = response?.status() ?? 0;
+        await page.waitForLoadState("networkidle", { timeout: 3500 }).catch(() => {});
+
+        if (httpStatus === 0 || httpStatus >= 400) {
+          allIssues.push({
+            viewport: preset.name,
+            severity: "error",
+            category: "network",
+            message: `Main document returned HTTP ${httpStatus || "unreachable"} at ${url.pathname}`,
+          });
+        }
+        for (const errText of consoleErrors.slice(0, 10)) {
+          allIssues.push({
+            viewport: preset.name,
+            severity: "error",
+            category: "console",
+            message: errText,
+          });
+        }
+        for (const netErr of networkErrors.slice(0, 10)) {
+          allIssues.push({
+            viewport: preset.name,
+            severity: "error",
+            category: "network",
+            message: `${netErr.method} ${netErr.url} returned HTTP ${netErr.status}`,
+          });
+        }
+
+        const domAudit = (await page.evaluate(() => {
+          const doc = (globalThis as any).document;
+          const getCS = (globalThis as any).getComputedStyle;
+          const docEl = doc.documentElement;
+          const overflowPx = Math.max(0, Math.round(docEl.scrollWidth - docEl.clientWidth));
+          let overflowSelector: string | undefined;
+          if (overflowPx > 2) {
+            let maxRight = docEl.clientWidth;
+            for (const el of Array.from<any>(doc.querySelectorAll("body *")).slice(0, 400)) {
+              const r = el.getBoundingClientRect();
+              if (r.right > maxRight + 1 && r.width > 0 && r.height > 0) {
+                maxRight = r.right;
+                overflowSelector = el.id
+                  ? `#${el.id}`
+                  : `${String(el.tagName).toLowerCase()}${el.className && typeof el.className === "string" ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".") : ""}`;
+              }
+            }
+          }
+
+          const brokenImages: string[] = [];
+          for (const img of Array.from<any>(doc.querySelectorAll("img"))) {
+            const r = img.getBoundingClientRect();
+            if (r.width === 0 && r.height === 0 && getCS(img).display === "none") continue;
+            if (img.complete && img.naturalWidth === 0) {
+              brokenImages.push(img.getAttribute("src")?.slice(0, 100) || "img");
+            }
+          }
+
+          const emptyControls: string[] = [];
+          for (const ctrl of Array.from<any>(doc.querySelectorAll("button, a[href]")).slice(0, 200)) {
+            const style = getCS(ctrl);
+            if (style.display === "none" || style.visibility === "hidden") continue;
+            const r = ctrl.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+            const label = String(
+              ctrl.innerText ||
+              ctrl.getAttribute("aria-label") ||
+              ctrl.getAttribute("title") ||
+              ""
+            ).trim();
+            const hasGraphic = !!ctrl.querySelector("svg, img, canvas");
+            if (!label && !hasGraphic) {
+              emptyControls.push(ctrl.id ? `#${ctrl.id}` : String(ctrl.tagName).toLowerCase());
+            }
+          }
+
+          const bodyTextLen = String(doc.body?.innerText || "").trim().length;
+          const visualCount = doc.querySelectorAll("img, svg, canvas, video, iframe, button, input").length;
+          return {
+            overflowPx,
+            overflowSelector,
+            brokenImages: brokenImages.slice(0, 10),
+            emptyControls: emptyControls.slice(0, 10),
+            isBlank: bodyTextLen === 0 && visualCount === 0,
+          };
+        })) as {
+          overflowPx: number;
+          overflowSelector?: string;
+          brokenImages: string[];
+          emptyControls: string[];
+          isBlank: boolean;
+        };
+
+        if (domAudit.isBlank) {
+          allIssues.push({
+            viewport: preset.name,
+            severity: "error",
+            category: "blank_render",
+            message: "Page rendered completely blank (no visible text or visual elements).",
+          });
+        }
+        if (domAudit.overflowPx > 2) {
+          allIssues.push({
+            viewport: preset.name,
+            severity: "warning",
+            category: "overflow",
+            message: `Horizontal overflow of ${domAudit.overflowPx}px detected at ${preset.width}px width.`,
+            selector: domAudit.overflowSelector,
+          });
+        }
+        for (const src of domAudit.brokenImages) {
+          allIssues.push({
+            viewport: preset.name,
+            severity: "error",
+            category: "broken_media",
+            message: `Broken image (naturalWidth=0): ${src}`,
+          });
+        }
+        for (const sel of domAudit.emptyControls) {
+          allIssues.push({
+            viewport: preset.name,
+            severity: "warning",
+            category: "a11y",
+            message: `Visible interactive control missing accessible label or icon.`,
+            selector: sel,
+          });
+        }
+
+        let pixelDiffRatio: number | undefined;
+        let layoutShiftCount: number | undefined;
+        let semanticChangeCount: number | undefined;
+
+        if (compareToBaseline) {
+          const baselineCp = [...history]
+            .reverse()
+            .find(
+              (c) =>
+                c.screenshotHash &&
+                c.evidence?.viewport.width === preset.width &&
+                c.evidence?.viewport.height === preset.height,
+            );
+          if (baselineCp && baselineCp.screenshotHash && baselineCp.elementMapHash) {
+            const shot = await page.screenshot({ type: "png" });
+            const liveElements = await page.evaluate(() => {
+              const doc = (globalThis as any).document;
+              const nodes: Array<Record<string, unknown>> = [];
+              let idx = 0;
+              for (const el of Array.from<any>(doc.querySelectorAll("h1,h2,h3,button,a,input,section,main,header,footer,[data-testid],[id]")).slice(0, 180)) {
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                nodes.push({
+                  nodeId: `live_${idx++}`,
+                  tag: String(el.tagName).toLowerCase(),
+                  testId: el.getAttribute("data-testid") || undefined,
+                  domId: el.id || undefined,
+                  role: el.getAttribute("role") || undefined,
+                  ariaLabel: el.getAttribute("aria-label") || undefined,
+                  textSnippet: String(el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 80),
+                  ancestorPath: [],
+                  selector: el.id ? `#${el.id}` : String(el.tagName).toLowerCase(),
+                  bounds: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
+                });
+              }
+              return nodes;
+            });
+            const baselinePng = this.store.cas.getBuffer(baselineCp.screenshotHash);
+            const baselineEls = this.store.cas.getJson<{ elements: ElementNode[] }>(baselineCp.elementMapHash).elements;
+            const { diff } = await compareCheckpoints({
+              projectId: baselineCp.projectId,
+              beforeCheckpointId: baselineCp.checkpointId,
+              afterCheckpointId: "live_verify",
+              route: url.pathname,
+              viewportLabel: `${preset.width}x${preset.height}`,
+              beforePng: baselinePng,
+              afterPng: shot,
+              beforeElements: baselineEls,
+              afterElements: liveElements as unknown as ElementNode[],
+            });
+            pixelDiffRatio = diff.pixelDiffRatio;
+            layoutShiftCount = diff.changes.filter((c) => c.kind === "moved").length;
+            semanticChangeCount = diff.changes.length;
+            if (layoutShiftCount >= 5) {
+              allIssues.push({
+                viewport: preset.name,
+                severity: "warning",
+                category: "layout_shift",
+                message: `${layoutShiftCount} elements shifted position compared to baseline #${baselineCp.seq}.`,
+              });
+            }
+          }
+        }
+
+        viewportReports.push({
+          viewport: preset.name,
+          width: preset.width,
+          height: preset.height,
+          httpStatus,
+          consoleErrorCount: consoleErrors.length,
+          networkErrorCount: networkErrors.length,
+          horizontalOverflowPx: domAudit.overflowPx,
+          brokenImageCount: domAudit.brokenImages.length,
+          emptyControlCount: domAudit.emptyControls.length,
+          ...(pixelDiffRatio !== undefined ? { pixelDiffRatio, layoutShiftCount, semanticChangeCount } : {}),
+        });
+        await context.close();
+      }
+    } finally {
+      await browser.close();
+    }
+
+    const errorCount = allIssues.filter((i) => i.severity === "error").length;
+    const warningCount = allIssues.filter((i) => i.severity === "warning").length;
+    const score = Math.max(0, 100 - errorCount * 25 - warningCount * 8);
+    const passed = errorCount === 0;
+    return {
+      passed,
+      score,
+      url: url.href,
+      checkedAt: new Date().toISOString(),
+      viewports: viewportReports,
+      issues: allIssues,
+      summary: passed
+        ? `UI verification passed (${score}/100) across ${viewportReports.map((v) => v.viewport).join(", ")}${warningCount ? ` with ${warningCount} warning(s)` : ""}.`
+        : `UI verification failed (${score}/100): ${errorCount} error(s), ${warningCount} warning(s).`,
+    };
+  }
 }

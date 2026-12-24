@@ -349,6 +349,8 @@ export class LocalVcrService {
         return { id: req.id, ok: true, result: await this.review.restore(params) };
       case "keep_checkpoint":
         return { id: req.id, ok: true, result: this.review.keep(params) };
+      case "verify_ui":
+        return { id: req.id, ok: true, result: await this.review.verifyUi(params) };
 
       case "get_panel_state":
         return { id: req.id, ok: true, result: this.panelState };

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -19,6 +19,7 @@ const PANEL_HTML_PATH = path.join(REPO_ROOT, "packages", "panel-ui", "dist", "pa
 const SERVICE_CLI_PATH = path.join(REPO_ROOT, "packages", "service", "dist", "cli.js");
 const VIEWER_SCRIPT_PATH = path.join(REPO_ROOT, "scripts", "viewer.mjs");
 const LIVE_FRAME_PATH = path.join(REPO_ROOT, "scripts", "live-frame.html");
+const PR_CARD_SCRIPT_PATH = path.join(REPO_ROOT, "scripts", "pr-card.mjs");
 
 const PANEL_URI = "ui://vcr/panel.html";
 const PANEL_MIME = "text/html;profile=mcp-app";
@@ -71,16 +72,6 @@ async function service(method: PipeRequest["method"], args: Record<string, unkno
   return response;
 }
 
-function isPostAiWorkspace(workspacePath: string): boolean {
-  try {
-    const pkgPath = path.join(workspacePath, "package.json");
-    if (!fs.existsSync(pkgPath)) return false;
-    return JSON.parse(fs.readFileSync(pkgPath, "utf8")).name === "postai-website";
-  } catch {
-    return false;
-  }
-}
-
 function checkLiveBridge(workspacePath: string): { present: boolean; path?: string } {
   for (const rel of ["__vcr_live.html", path.join("public", "__vcr_live.html")]) {
     const candidate = path.join(workspacePath, rel);
@@ -119,11 +110,12 @@ async function launchViewer(args: {
     cliArgs.push("--live", liveOrigin);
     if (args.sourceMode !== false) {
       cliArgs.push("--source");
-      const enablePostai = args.interactivePreview ?? isPostAiWorkspace(workspacePath);
-      if (enablePostai && isPostAiWorkspace(workspacePath)) {
-        cliArgs.push("--postai-preview", "--fullstack");
-      } else if (args.fullStack) {
-        cliArgs.push("--fullstack");
+      const enableShadow = args.interactivePreview !== false;
+      if (enableShadow) {
+        cliArgs.push("--shadow-preview", "--fullstack");
+      } else {
+        cliArgs.push("--no-shadow");
+        if (args.fullStack) cliArgs.push("--fullstack");
       }
     }
   }
@@ -357,7 +349,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           interactivePreview: {
             type: "boolean",
-            description: "Enable isolated right-pane interactive preview testing before accepting (auto-enabled for PostAI workspaces).",
+            description: "Enable universal isolated right-pane full-stack shadow preview before accepting (default true for all workspaces).",
           },
           provider: {
             type: "string",
@@ -418,6 +410,43 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           excludedCount: { type: "number" },
         },
         required: ["checkpointId", "element"],
+      },
+    },
+    {
+      name: "vcr_verify_ui",
+      description:
+        "Closed-loop self-verification check for AI coding agents: inspects local web app across responsive viewports for console errors, failed network requests, horizontal overflow, broken images, accessibility issues, and baseline layout shifts.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          workspacePath: workspace,
+          url: { type: "string", description: "Loopback HTTP dev URL (e.g. http://127.0.0.1:5173)" },
+          viewports: {
+            type: "array",
+            items: { type: "string", enum: ["desktop", "tablet", "mobile"] },
+            description: "Viewports to audit (default ['desktop', 'mobile']).",
+          },
+          compareToBaseline: {
+            type: "boolean",
+            description: "Compare live render against latest saved checkpoint of the same viewport (default true).",
+          },
+        },
+        required: ["workspacePath", "url"],
+      },
+    },
+    {
+      name: "vcr_export_pr_card",
+      description:
+        "Export a self-contained interactive Before/After HTML Visual PR Evidence Card and GitHub/GitLab Pull Request Markdown summary for a workspace.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          workspacePath: workspace,
+          beforeCheckpointId: { type: "string", description: "Optional baseline checkpoint ID (defaults to kept baseline or first checkpoint)." },
+          afterCheckpointId: { type: "string", description: "Optional target checkpoint ID (defaults to latest checkpoint)." },
+          outDir: { type: "string", description: "Optional output directory (defaults to <workspacePath>/.amirror-pr)." },
+        },
+        required: ["workspacePath"],
       },
     },
     {
@@ -649,6 +678,54 @@ async function handleTool(params: { name: string; arguments?: Record<string, unk
         _meta: {
           selection: res.result,
         },
+      };
+    }
+
+    case "vcr_verify_ui": {
+      const { workspacePath } = await resolveWorkspacePath(args.workspacePath);
+      if (!workspacePath) throw new Error("Provide workspacePath to verify UI.");
+      const res = await service("verify_ui", { ...args, workspacePath });
+      return {
+        content: [{ type: "text", text: JSON.stringify(res.result) }],
+        structuredContent: res.result as Record<string, unknown>,
+      };
+    }
+
+    case "vcr_export_pr_card": {
+      const { workspacePath } = await resolveWorkspacePath(args.workspacePath);
+      if (!workspacePath) throw new Error("Provide workspacePath to export a PR card.");
+      const timeline = (await service("list_checkpoints", { workspacePath })).result as {
+        checkpoints: Array<{ id: string; seq: number }>;
+        keptBaselineId?: string;
+      };
+      if (!timeline.checkpoints || timeline.checkpoints.length === 0) {
+        throw new Error("No saved checkpoints found for this workspace. Capture at least one checkpoint first.");
+      }
+      const afterCp = args.afterCheckpointId
+        ? timeline.checkpoints.find((c) => c.id === args.afterCheckpointId)
+        : timeline.checkpoints.at(-1);
+      const beforeCp = args.beforeCheckpointId
+        ? timeline.checkpoints.find((c) => c.id === args.beforeCheckpointId)
+        : timeline.checkpoints.find((c) => c.id === timeline.keptBaselineId) ?? timeline.checkpoints[0];
+      if (!beforeCp || !afterCp) throw new Error("Requested checkpoint ID not found in workspace history.");
+      const comparison = (
+        await service("compare_checkpoints", {
+          workspacePath,
+          beforeCheckpointId: beforeCp.id,
+          afterCheckpointId: afterCp.id,
+        })
+      ).result;
+      const prMod = await import(pathToFileURL(PR_CARD_SCRIPT_PATH).href);
+      const card = prMod.writePrEvidenceCard({
+        workspacePath,
+        beforeLabel: `#${beforeCp.seq}`,
+        afterLabel: `#${afterCp.seq}`,
+        comparison,
+        outDir: typeof args.outDir === "string" ? args.outDir : undefined,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(card) }],
+        structuredContent: card,
       };
     }
 

@@ -15,10 +15,17 @@ Watch local web apps as you edit, compare visual and line-level code diffs with 
   - Click any element on the preview to attach it to chat in one click.
   - Optional **History** drawer for browsing or restoring older snapshots, and 1-click **Recent projects** switching.
 - **Full-Window Live Split Workbench (`vcr_open_live_viewer`):**
-  - **Zero-touch loopback proxy** ([scripts/live-proxy.mjs](scripts/live-proxy.mjs)) — injects the live bridge in memory with no helper files added to target repos.
+  - **Zero-touch loopback proxy with WebSocket/HMR passthrough** ([scripts/live-proxy.mjs](scripts/live-proxy.mjs)) — injects the live bridge in memory with live HMR and zero helper files added to target repos.
+  - **Exact React/Vue/Svelte Component-to-Source Mapping** ([scripts/live-frame.html](scripts/live-frame.html)) — clicking any element resolves component stack and exact `file:line` coordinates directly into proposal prompts.
   - **Left pane (Original):** Browsable local site, completely untouched until you click Accept.
-  - **Right pane (Preview & Shadow Sandbox):** Select any element, ask Antigravity (`agy`) or Codex (`codex`) for CSS, UI, or full-stack backend changes, and click **Test live** to run modified frontend + backend in a disposable temp shadow directory with `:memory:` SQLite and a live **API & Error Inspector** (`API: N`).
+  - **Right pane (Universal Full-Stack Shadow Sandbox)** ([scripts/shadow-preview.mjs](scripts/shadow-preview.mjs)): Works across Vite, Next.js, Cloudflare Workers, Node servers, Static HTML, and PostAI — runs modified frontend + backend in a disposable shadow server with ephemeral `:memory:` DB and a live **API & Error Inspector** (`API: N`).
   - **Direct Accept / Discard / 1-click Undo:** Atomic multi-file writes with stale-file conflict checks and byte-identical Undo.
+- **Closed-Loop Agent UI Verification (`vcr_verify_ui`) & Visual PR Evidence Cards (`vcr_export_pr_card`):**
+  - Automated multi-viewport (`desktop` + `mobile`) audit for console errors, failed network requests, horizontal overflow, broken images, accessibility gaps, and baseline layout shifts.
+  - 1-click export of a self-contained interactive Before/After HTML slider and GitHub Pull Request Markdown summary.
+- **Portable CLI (`amirror`) & Cross-Platform Isolation:**
+  - `node scripts/amirror-cli.mjs init --host antigravity|claude|codex|cursor` configures any supported host without hardcoded paths (plus `--no-hooks` for public directory compliance).
+  - Fail-closed native isolation across **Windows AppContainer**, **macOS Seatbelt**, **Linux Bubblewrap**, and **Docker**.
 
 ---
 
@@ -58,6 +65,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install-desktop.ps1
 | Script | What it verifies |
 | --- | --- |
 | `npm test` | Store (CAS + SQLite), Playwright recorder, diff-engine, and Windows AppContainer/Docker isolation unit tests |
+| `npm run verify:upgrades` | WebSocket HMR proxy tunnel, universal full-stack shadow preview, `vcr_verify_ui` self-check, Visual PR Evidence Card export, and `amirror` CLI |
 | `node scripts/verify-live-proxy.mjs` | Zero-touch loopback reverse proxy (`/__vcr_live.html`, Origin/Referer rewrite, multi `Set-Cookie`, redirects, 502 handling) |
 | `node scripts/verify-viewer.mjs <workspace>` | External history viewer, 50/50 split divider, viewports, launch expiry, and origin/auth checks |
 | `node scripts/verify-postai-preview.mjs <postai-dir>` | Sandboxed interactive preview, isolated in-memory API, and DB reset |
