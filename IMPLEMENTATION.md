@@ -6,11 +6,11 @@ Use the agreed requirements in the brief and the technical design in the bluepri
 
 ## 1. Prove desktop access
 
-- [ ] Install the development plugin in a test workspace. Open a conversation panel and verify the local MCP connection.
-- [ ] Verify trusted lifecycle events on startup, resume and the first coding request before anyone opens the panel. Test a repository with multiple web apps and an existing project without Git.
-- [ ] Select a control and inspect the context that reaches the intended chat. Verify that the recorder sees the actual interactive tab, including scroll and transient UI state.
-- [ ] Test a page that blocks embedding. Attempt automatic handoff to the built-in browser. Preserve the comparison pair, navigator position and pending decisions. Report any unsupported handoff path.
-- [ ] Prove restrictions on Windows and Docker with disposable test files. Verify that a child process cannot write to the original project. Record what happens if Docker is unavailable.
+- [ ] Install the development plugin in a test workspace. Open a conversation panel and verify the local MCP connection. *(Harness verified: stdio MCP + `ui://vcr/panel.html` + named-pipe daemon pass; pending live load inside `OpenAI.Codex` GUI — see [docs/capability-matrix.md](docs/capability-matrix.md).)*
+- [ ] Verify trusted lifecycle events on startup, resume and the first coding request before anyone opens the panel. Test a repository with multiple web apps and an existing project without Git. *(Harness verified: `hook-cli.js`, multi-app repo, and non-Git static site pass; pending live `OpenAI.Codex` hook trigger test.)*
+- [ ] Select a control and inspect the context that reaches the intended chat. Verify that the recorder sees the actual interactive tab, including scroll and transient UI state. *(Harness verified: `vcr_attach_selection` + dev bridge scroll/modal ingestion pass; pending live `OpenAI.Codex` composer test.)*
+- [ ] Test a page that blocks embedding. Attempt automatic handoff to the built-in browser. Preserve the comparison pair, navigator position and pending decisions. Report any unsupported handoff path. *(Harness verified: `/blocked` headers + state-preserving `vcr_open_external_browser` pass; pending live `OpenAI.Codex` `ui/open-link` test.)*
+- [x] Prove restrictions on Windows and Docker with disposable test files. Verify that a child process cannot write to the original project. Record what happens if Docker is unavailable. *(Verified 2026-12-24 on Windows 10 Pro Build 19045 + Docker 29.8.2; both Windows AppContainer and Docker canaries passed all 4 assertions and fail-closed Docker-unavailable test — see [docs/capability-matrix.md](docs/capability-matrix.md) and [docs/evidence/phase1-verification.json](docs/evidence/phase1-verification.json). Localhost preview loopback and Playwright-in-Docker remain scheduled for Phase 5.)*
 
 **Exit evidence** — A desktop capability matrix with observed results for each case. Keep unverified capabilities visible throughout the project.
 

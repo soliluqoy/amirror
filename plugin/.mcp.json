@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "visual_change_review": {
+      "command": "node",
+      "args": ["C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/server.js"],
+      "cwd": "C:/zsolusi/diff-plugin",
+      "env_vars": ["LOCALAPPDATA", "USERPROFILE", "USERNAME", "PATH", "VCR_STORE_DIR", "VCR_PIPE_PATH"],
+      "startup_timeout_sec": 10,
+      "tool_timeout_sec": 120
+    }
+  }
+}

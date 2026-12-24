@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.vcr-tmp/
+docs/evidence/tmp/
+packages/isolation/native/*.exe
+packages/isolation/native/*.pdb
+*.log
+.DS_Store
+Thumbs.db

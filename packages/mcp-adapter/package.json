@@ -1,0 +1,15 @@
+{
+  "name": "@vcr/mcp-adapter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/server.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "@vcr/contracts": "*",
+    "@vcr/service": "*"
+  }
+}

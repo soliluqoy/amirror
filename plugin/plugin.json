@@ -1,0 +1,75 @@
+{
+  "name": "visual-change-review",
+  "version": "0.1.0",
+  "description": "Track web apps across coding sessions, compare any two recorded views side by side, and request isolated visual edits from selected elements.",
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/",
+  "hooks": {
+    "hooks": {
+      "SessionStart": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js SessionStart"
+            }
+          ]
+        }
+      ],
+      "PreToolUse": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js PreToolUse"
+            }
+          ]
+        }
+      ],
+      "PostToolUse": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js PostToolUse"
+            }
+          ]
+        }
+      ],
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "mcp_tool",
+              "server": "visual_change_review",
+              "tool": "vcr_record_hook",
+              "input": {
+                "hook_event_name": "${hook_event_name}",
+                "session_id": "${session_id}",
+                "turn_id": "${turn_id}"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "conversation_panel": {
+        "server": "visual_change_review",
+        "tool": "vcr_open_panel",
+        "resourceUri": "ui://vcr/panel.html"
+      }
+    }
+  },
+  "interface": {
+    "displayName": "Visual Change Review",
+    "shortDescription": "Side-by-side visual timeline and isolated UI revisions",
+    "longDescription": "Automatically records settled visual states of local web apps, compares versions side by side with layout-shift awareness, and isolates canvas-selected revisions until approved.",
+    "developerName": "Local Personal Release",
+    "category": "Engineering",
+    "capabilities": ["Interactive", "Read", "Write"]
+  }
+}

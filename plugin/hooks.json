@@ -1,0 +1,37 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js SessionStart"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js PreToolUse"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node C:/zsolusi/diff-plugin/packages/mcp-adapter/dist/hook-cli.js PostToolUse"
+          }
+        ]
+      }
+    ]
+  }
+}

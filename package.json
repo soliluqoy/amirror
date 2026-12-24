@@ -1,0 +1,22 @@
+{
+  "name": "visual-change-review",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "fixtures/checkout-app"
+  ],
+  "scripts": {
+    "build": "npm run build -w @vcr/contracts && npm run build -w @vcr/service && npm run build -w @vcr/isolation && npm run build -w @vcr/panel-ui && npm run build -w @vcr/mcp-adapter",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test packages/*/dist/**/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "esbuild": "^0.25.2",
+    "typescript": "^5.8.3"
+  }
+}
