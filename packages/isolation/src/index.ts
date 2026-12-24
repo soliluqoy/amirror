@@ -76,3 +76,14 @@ export {
   isDockerAvailable,
   runInDockerContainer,
 } from "./docker-runner.js";
+export {
+  StaleApprovalError,
+  UnseenRevisionError,
+  applyApprovedProposal,
+  buildProposalInIsolation,
+  inventoryWorkspace,
+  rejectProposal,
+  resolveDependentSelection,
+  type ProposalBuildResult,
+  type ProposalEditUnit,
+} from "./proposal-engine.js";

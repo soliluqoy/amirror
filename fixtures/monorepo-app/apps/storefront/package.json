@@ -1,0 +1,6 @@
+{
+  "name": "@mono/storefront",
+  "private": true,
+  "dependencies": { "react": "^19.0.0", "vite": "^6.0.0" },
+  "scripts": { "dev": "vite" }
+}

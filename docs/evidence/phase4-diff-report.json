@@ -1,0 +1,100 @@
+{
+  "timestamp": "2026-12-24T19:32:25.806Z",
+  "pixelDiffRatio": 0.147956,
+  "totalChangesDetected": 26,
+  "bannerChange": {
+    "changeId": "chg_38d15ef9",
+    "section": "Promo Banner",
+    "kind": "added",
+    "summary": "Added section \"Seasonal Release Promotion This tall banner shif\"",
+    "confidence": 0.95,
+    "afterNodeId": "promo-banner",
+    "beforeBounds": {
+      "x": 200,
+      "y": 54,
+      "width": 880,
+      "height": 4
+    },
+    "afterBounds": {
+      "x": 200,
+      "y": 78,
+      "width": 880,
+      "height": 197
+    },
+    "sourceHint": {
+      "file": "src/server.mjs",
+      "line": 70,
+      "componentName": "server",
+      "confidence": "high"
+    }
+  },
+  "movedCardAChange": {
+    "changeId": "chg_ad947644",
+    "section": "Product Cards",
+    "kind": "moved",
+    "summary": "Shifted article \"Starter Plan (Product A) Core worksp\" by (+0px, +221px)",
+    "confidence": 0.99,
+    "beforeNodeId": "product-card-a",
+    "afterNodeId": "product-card-a",
+    "beforeBounds": {
+      "x": 200,
+      "y": 162,
+      "width": 430,
+      "height": 246
+    },
+    "afterBounds": {
+      "x": 200,
+      "y": 383,
+      "width": 430,
+      "height": 246
+    },
+    "shiftDelta": {
+      "dx": 0,
+      "dy": 221
+    },
+    "sourceHint": {
+      "file": "src/server.mjs",
+      "line": 87,
+      "componentName": "server",
+      "confidence": "high"
+    }
+  },
+  "editedCheckoutButtonChange": {
+    "changeId": "chg_b973c138",
+    "section": "Checkout Actions",
+    "kind": "style_changed",
+    "summary": "Style changed (color, backgroundColor, outline) on button \"Checkout Now\" (also shifted dy=221px)",
+    "confidence": 0.99,
+    "beforeNodeId": "primary-checkout-btn",
+    "afterNodeId": "primary-checkout-btn",
+    "beforeBounds": {
+      "x": 221,
+      "y": 997,
+      "width": 133,
+      "height": 40
+    },
+    "afterBounds": {
+      "x": 221,
+      "y": 1218,
+      "width": 133,
+      "height": 40
+    },
+    "shiftDelta": {
+      "dx": 0,
+      "dy": 221
+    },
+    "sourceHint": {
+      "file": "src/server.mjs",
+      "line": 106,
+      "componentName": "server",
+      "confidence": "high"
+    }
+  },
+  "duplicateButtonStrictness": {
+    "status": "ambiguous",
+    "candidateCount": 2
+  },
+  "removedTargetStatus": "missing",
+  "absentBaselineCoverageStatus": "missing",
+  "unmappedCanvasFallback": "region_selection"
+}

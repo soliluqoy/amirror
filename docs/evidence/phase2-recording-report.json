@@ -1,0 +1,31 @@
+{
+  "timestamp": "2026-12-24T19:32:30.024Z",
+  "scriptedTransitionsExpected": 8,
+  "scriptedTransitionsCaptured": 8,
+  "missedScriptedTransitions": 0,
+  "offlineBaselineSaved": true,
+  "movingRegionsDetectedDuringClockAnimation": 1,
+  "privacyExclusionVerifiedViewports": [
+    "1280x800",
+    "390x844"
+  ],
+  "captureLatencyMs": {
+    "min": 517,
+    "avg": 776,
+    "max": 1387
+  },
+  "maxQueueDepthObserved": 2,
+  "cpuTimeMs": {
+    "user": 4203,
+    "system": 218
+  },
+  "storageBreakdownBytes": {
+    "source": 14369,
+    "dependencies": 1170,
+    "frames": 1018214,
+    "metadata": 119065,
+    "totalUniqueBytes": 1152818,
+    "objectCount": 25
+  },
+  "projectedUniqueBytesPerHourAt10EventsPerMin": 76366050
+}

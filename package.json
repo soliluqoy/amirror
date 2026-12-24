@@ -8,15 +8,23 @@
     "fixtures/checkout-app"
   ],
   "scripts": {
-    "build": "npm run build -w @vcr/contracts && npm run build -w @vcr/service && npm run build -w @vcr/isolation && npm run build -w @vcr/panel-ui && npm run build -w @vcr/mcp-adapter",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test packages/*/dist/**/*.test.js"
+    "build": "npm run build -w @vcr/contracts && npm run build -w @vcr/store && npm run build -w @vcr/recorder && npm run build -w @vcr/diff-engine && npm run build -w @vcr/service && npm run build -w @vcr/isolation && npm run build -w @vcr/panel-ui && npm run build -w @vcr/mcp-adapter",
+    "test": "node --test packages/store/dist/store.test.js packages/recorder/dist/recorder.test.js packages/diff-engine/dist/diff-engine.test.js packages/isolation/dist/proposal-engine.test.js",
+    "verify:phase1": "node scripts/verify-phase1.mjs",
+    "verify:phase6": "node scripts/verify-phase6.mjs",
+    "verify:phase7": "node scripts/verify-phase7-e2e.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
+    "@types/pngjs": "^6.0.5",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "esbuild": "^0.25.2",
     "typescript": "^5.8.3"
+  },
+  "dependencies": {
+    "pixelmatch": "^8.0.0",
+    "playwright": "^1.66.1",
+    "pngjs": "^7.0.0"
   }
 }

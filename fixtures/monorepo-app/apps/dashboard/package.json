@@ -1,0 +1,6 @@
+{
+  "name": "@mono/dashboard",
+  "private": true,
+  "dependencies": { "next": "^15.0.0" },
+  "scripts": { "dev": "next dev" }
+}

@@ -15,6 +15,7 @@
     "build": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@vcr/contracts": "*"
+    "@vcr/contracts": "*",
+    "@vcr/store": "*"
   }
 }

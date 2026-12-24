@@ -1,0 +1,149 @@
+{
+  "timestamp": "2026-12-24T19:30:38.893Z",
+  "appsTested": {
+    "staticHtml": {
+      "framework": "static-html",
+      "summary": {
+        "observed": 3,
+        "missing": 0,
+        "untested": 0,
+        "failed": 0
+      }
+    },
+    "monorepo": {
+      "projectId": "proj_0093d7abe6d68e29",
+      "apps": [
+        {
+          "appId": "app_8633d340cefd",
+          "name": "@mono/dashboard",
+          "framework": "nextjs"
+        },
+        {
+          "appId": "app_643b054f2cd0",
+          "name": "@mono/storefront",
+          "framework": "vite"
+        }
+      ]
+    },
+    "nonGitProject": {
+      "hasGit": false,
+      "framework": "static-html"
+    },
+    "ssrApp": {
+      "skippedLeakedBundle": [
+        ".next/client-chunk.js"
+      ],
+      "orderMutationsDuringScan": 0,
+      "summary": {
+        "observed": 9,
+        "missing": 1,
+        "untested": 1,
+        "failed": 3
+      }
+    },
+    "checkoutComponentApp": {
+      "framework": "node-web",
+      "routesVerified": [
+        "/auth",
+        "/blocked"
+      ]
+    }
+  },
+  "coverageMatrix": [
+    {
+      "route": "/",
+      "viewport": "desktop (1280x800)",
+      "status": "observed",
+      "checkpointId": "chk_c818ae3ec1f2"
+    },
+    {
+      "route": "/pricing",
+      "viewport": "desktop (1280x800)",
+      "status": "observed",
+      "checkpointId": "chk_3b46aacd58ea"
+    },
+    {
+      "route": "/about",
+      "viewport": "desktop (1280x800)",
+      "status": "observed",
+      "checkpointId": "chk_a12fb4b9c031"
+    },
+    {
+      "route": "/broken-route",
+      "viewport": "desktop (1280x800)",
+      "status": "failed",
+      "reason": "HTTP 500 when scanning safe GET route"
+    },
+    {
+      "route": "/",
+      "viewport": "tablet (768x1024)",
+      "status": "observed",
+      "checkpointId": "chk_92e1d9473091"
+    },
+    {
+      "route": "/pricing",
+      "viewport": "tablet (768x1024)",
+      "status": "observed",
+      "checkpointId": "chk_5f59f4c4ca48"
+    },
+    {
+      "route": "/about",
+      "viewport": "tablet (768x1024)",
+      "status": "observed",
+      "checkpointId": "chk_5a585580ad26"
+    },
+    {
+      "route": "/broken-route",
+      "viewport": "tablet (768x1024)",
+      "status": "failed",
+      "reason": "HTTP 500 when scanning safe GET route"
+    },
+    {
+      "route": "/",
+      "viewport": "mobile (390x844)",
+      "status": "observed",
+      "checkpointId": "chk_26d909eadecd"
+    },
+    {
+      "route": "/pricing",
+      "viewport": "mobile (390x844)",
+      "status": "observed",
+      "checkpointId": "chk_7538a1ca8ed3"
+    },
+    {
+      "route": "/about",
+      "viewport": "mobile (390x844)",
+      "status": "observed",
+      "checkpointId": "chk_c9698828ae5f"
+    },
+    {
+      "route": "/broken-route",
+      "viewport": "mobile (390x844)",
+      "status": "failed",
+      "reason": "HTTP 500 when scanning safe GET route"
+    },
+    {
+      "route": "/new-unbaselined-route",
+      "viewport": "all",
+      "status": "missing",
+      "reason": "No historical baseline recorded for this route."
+    },
+    {
+      "route": "/api/place-order (POST transaction skipped)",
+      "viewport": "all",
+      "status": "untested",
+      "reason": "Skipped by safe scan policy (mutating transaction or unconfigured auth state)."
+    }
+  ],
+  "historicalReplay": {
+    "missingDependencyLabel": "Source saved · Preview unavailable",
+    "reconstructedCheckpointId": "recon_3cbbd4de5c72",
+    "reconstructedOrigin": "reconstructed",
+    "originalRemainedSourceOnly": true
+  },
+  "authAndBlockedRevalidation": {
+    "preAuthText": "Please sign in to access saved checkout settings.",
+    "postAuthMatchedText": "Authenticated as demo-reviewer@local.test",
+    "blockedTargetRevalidated": true
+  }
+}

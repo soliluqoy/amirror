@@ -1,0 +1,5 @@
+{
+  "name": "vcr-fixture-monorepo",
+  "private": true,
+  "workspaces": ["apps/*"]
+}

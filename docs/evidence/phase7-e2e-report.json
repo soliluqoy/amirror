@@ -1,0 +1,39 @@
+{
+  "timestamp": "2026-12-24T19:32:42.878Z",
+  "passed": true,
+  "stepsVerified": {
+    "offlineUncommittedStartPreserved": true,
+    "offlineBaselineReconstructedSeparately": true,
+    "ordinaryChatEditCaptured": true,
+    "modalOpenClosePreservedInTimeline": true,
+    "livePriceRefreshCaptured": true,
+    "restartAndReopenInSecondChat": true,
+    "diffDistinguishedBannerMovedCardEditedButtonAndPrice": true,
+    "partialAcceptanceOutlineRestoredTypographyRejected": true,
+    "otherButtonsPriceLogicUncommittedHeaderAndStagedWorkIntact": true,
+    "rejectedProposalZeroWrites": true,
+    "independentBackupExportAndEmptyStoreRestoreVerified": true,
+    "privacyExclusionHeldInRestoredBackup": true
+  },
+  "checkpointCountInRestoredStore": 8,
+  "applyReceipt": {
+    "operationId": "e2e-apply-outline-only",
+    "proposalId": "prop_ddbd1bd98bc0",
+    "projectId": "proj_e2e_checkout",
+    "appliedRevision": "b9ec03caa340d298",
+    "filesTouched": [
+      "src/server.mjs"
+    ],
+    "gitIndexPreserved": true,
+    "appliedAt": "2026-12-24T19:32:39.600Z",
+    "postCaptureCheckpointId": "chk_75c35d962761"
+  },
+  "restoredStorageBreakdownBytes": {
+    "source": 43221,
+    "dependencies": 2186,
+    "frames": 738216,
+    "metadata": 121165,
+    "totalUniqueBytes": 904788,
+    "objectCount": 29
+  }
+}

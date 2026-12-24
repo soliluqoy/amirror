@@ -2,7 +2,7 @@
 
 Track a web app across long coding sessions, compare any two recorded views and request an edit by selecting an element. Keep the working project untouched until the user approves a canvas proposal.
 
-**Project status** — Planning documents only. Implementation and desktop compatibility testing have not started.
+**Project status** — Personal Windows desktop implementation built and verified across Phases 1–7 automated suites (`npm run build`, `npm test`, `verify:phase1`, `verify:phase6`, `verify:phase7`). Live interactive GUI verification inside `OpenAI.Codex` and a multi-hour live soak remain tracked in [docs/capability-matrix.md](docs/capability-matrix.md) and [IMPLEMENTATION.md](IMPLEMENTATION.md). See [docs/setup-and-limits.md](docs/setup-and-limits.md) to install and run locally.
 
 ## Reading order
 

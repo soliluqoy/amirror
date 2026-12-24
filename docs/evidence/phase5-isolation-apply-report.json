@@ -1,0 +1,28 @@
+{
+  "timestamp": "2026-12-24T19:32:25.257Z",
+  "zeroWritesBeforeApproval": true,
+  "zeroWritesOnRejection": true,
+  "runnersVerified": [
+    "windows_appcontainer",
+    "docker"
+  ],
+  "outOfScopeBlocked": true,
+  "dependencyGroupingVerified": true,
+  "partialAcceptanceKeptOutlineRejectedTypography": true,
+  "staleDriftRejectedAndUserWorkPreserved": true,
+  "interruptedApplyRolledBack": true,
+  "gitIndexPreserved": true,
+  "duplicateApprovalIdempotent": true,
+  "postApplyCaptureRetryWithoutReapply": true,
+  "applyReceipt": {
+    "operationId": "op-approve-final",
+    "proposalId": "prop_a33ea52c0b9c",
+    "projectId": "proj_p5",
+    "appliedRevision": "6f71a2342157f4c6",
+    "filesTouched": [
+      "src/checkout.html"
+    ],
+    "gitIndexPreserved": true,
+    "appliedAt": "2026-12-24T19:32:25.247Z"
+  }
+}
