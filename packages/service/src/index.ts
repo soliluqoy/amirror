@@ -31,6 +31,8 @@ export interface TabEventRecord {
   elements?: unknown[];
 }
 
+export const SERVICE_PROTOCOL_VERSION = "0.5.1";
+
 export class LocalVcrService {
   readonly pipePath: string;
   readonly storeDir: string;
@@ -66,6 +68,7 @@ export class LocalVcrService {
     this.loadPersistedLog();
 
     this.review = new DesktopReview(this.storeDir);
+    this.review.resumePersistedMonitors();
     await this.startBridgeServer();
     await this.startPipeServer();
 
@@ -247,7 +250,17 @@ export class LocalVcrService {
 
     switch (req.method) {
       case "ping":
-        return { id: req.id, ok: true, result: { pong: true, pid: process.pid } };
+        return {
+          id: req.id,
+          ok: true,
+          result: { pong: true, pid: process.pid, serviceVersion: SERVICE_PROTOCOL_VERSION },
+        };
+
+      case "shutdown":
+        setTimeout(() => {
+          void this.stop().finally(() => process.exit(0));
+        }, 25).unref();
+        return { id: req.id, ok: true, result: { stopping: true, pid: process.pid } };
 
       case "status":
         return {
@@ -274,8 +287,10 @@ export class LocalVcrService {
         const workspacePath = String(params.workspacePath || process.cwd());
         const { project, apps } = discoverWorkspace(workspacePath);
         this.projects.set(project.projectId, project);
+        this.review.store.upsertProject(project);
         for (const app of apps) {
           this.apps.set(app.appId, app);
+          this.review.store.upsertApp(app);
         }
         const active = Array.from(this.spans.values()).find(span => span.projectId === project.projectId && span.sessionId === String(params.sessionId || "local"));
         if (active) return {id: req.id, ok: true, result: {project, apps, span: active}};
@@ -307,7 +322,11 @@ export class LocalVcrService {
           if (!event.toolName?.includes("vcr_")) this.review.onHook(event.workspacePath, event.hookEventName);
           const { project, apps } = discoverWorkspace(event.workspacePath);
           this.projects.set(project.projectId, project);
-          for (const app of apps) this.apps.set(app.appId, app);
+          this.review.store.upsertProject(project);
+          for (const app of apps) {
+            this.apps.set(app.appId, app);
+            this.review.store.upsertApp(app);
+          }
         }
         this.persistLog();
         return { id: req.id, ok: true, result: event };
@@ -339,6 +358,8 @@ export class LocalVcrService {
 
       case "list_checkpoints":
         return { id: req.id, ok: true, result: this.review.list(params.workspacePath) };
+      case "auto_connect":
+        return { id: req.id, ok: true, result: await this.review.autoConnect(params, [this.bridgePort]) };
       case "capture_page":
         return { id: req.id, ok: true, result: await this.review.capture(params) };
       case "pause_capture":

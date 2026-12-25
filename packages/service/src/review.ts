@@ -6,7 +6,16 @@ import { DurableHistoryStore, type FileManifestEntry, type SnapshotManifest } fr
 import { captureStablePageCheckpoint, RESPONSIVE_PRESETS } from "@vcr/recorder";
 import { compareCheckpoints } from "@vcr/diff-engine";
 import { chromium, type Cookie } from "playwright";
-import { discoverWorkspace } from "./discovery.js";
+import { discoverWorkspace, probeLiveDevUrl } from "./discovery.js";
+
+interface PersistedWorkspacePref {
+  workspacePath: string;
+  url: string;
+  viewport: string;
+  paused?: boolean;
+  keptCheckpointId?: string;
+  updatedAt: string;
+}
 
 type Target = { workspacePath: string; url: string; viewport: string };
 type Monitor = Target & {
@@ -234,9 +243,106 @@ export class DesktopReview {
   private undoStack = new Map<string, Array<{ manifestHash: string; checkpointId?: string; label: string }>>();
   private redoStack = new Map<string, Array<{ manifestHash: string; label: string }>>();
   private lastUndoCheckpoint = new Map<string, string>();
+  private persistedPrefs = new Map<string, PersistedWorkspacePref>();
 
   constructor(private dir: string) {
     this.store = new DurableHistoryStore(dir);
+    this.loadPersistedPrefs();
+  }
+
+  private prefsFile(): string {
+    return path.join(this.dir, "monitors-state.json");
+  }
+
+  private loadPersistedPrefs(): void {
+    const file = this.prefsFile();
+    if (!fs.existsSync(file)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, PersistedWorkspacePref>;
+      if (!parsed || typeof parsed !== "object") return;
+      for (const [k, pref] of Object.entries(parsed)) {
+        if (!pref || typeof pref.workspacePath !== "string") continue;
+        this.persistedPrefs.set(k, pref);
+        if (pref.keptCheckpointId) {
+          this.keptBaseline.set(k, pref.keptCheckpointId);
+        }
+      }
+    } catch {
+      // ignore corrupt preferences file
+    }
+  }
+
+  private savePersistedPrefs(): void {
+    try {
+      fs.mkdirSync(this.dir, { recursive: true });
+      const file = this.prefsFile();
+      const tmp = `${file}.tmp`;
+      const obj: Record<string, PersistedWorkspacePref> = {};
+      for (const [k, pref] of this.persistedPrefs) {
+        obj[k] = pref;
+      }
+      fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), "utf8");
+      fs.renameSync(tmp, file);
+    } catch {
+      // best effort
+    }
+  }
+
+  private updatePref(root: string, patch: Partial<PersistedWorkspacePref>): void {
+    const k = key(root);
+    const prev = this.persistedPrefs.get(k);
+    const next: PersistedWorkspacePref = {
+      workspacePath: root,
+      url: patch.url ?? prev?.url ?? "",
+      viewport: patch.viewport ?? prev?.viewport ?? "desktop",
+      paused: patch.paused ?? prev?.paused ?? false,
+      keptCheckpointId: patch.keptCheckpointId !== undefined ? patch.keptCheckpointId : prev?.keptCheckpointId,
+      updatedAt: new Date().toISOString(),
+    };
+    this.persistedPrefs.set(k, next);
+    this.savePersistedPrefs();
+  }
+
+  private attachMonitor(target: Target): void {
+    const root = key(target.workspacePath);
+    this.unwatch(root);
+    const monitor: Monitor = { ...target, sessionId: crypto.randomUUID() };
+    this.monitors.set(root, monitor);
+    try {
+      monitor.watcher = fs.watch(target.workspacePath, { recursive: true, persistent: false }, (_, file) => {
+        if (
+          !file ||
+          !/\.(?:[cm]?[jt]sx?|html?|css|scss|less|vue|svelte|svg|png|jpe?g|webp|astro)$/i.test(file) ||
+          /(^|[\\/])(?:node_modules|\.git|\.next|coverage|\.cache)([\\/]|$)/.test(file)
+        )
+          return;
+        clearTimeout(monitor.timer);
+        monitor.timer = setTimeout(() => this.onHook(target.workspacePath, "SourceChange"), 400);
+      });
+      monitor.watcher.on("error", () => {
+        monitor.watcher?.close();
+        monitor.watcher = undefined;
+      });
+    } catch {
+      /* Trusted hooks remain available on filesystems without recursive watch. */
+    }
+  }
+
+  /**
+   * Restores previously active monitors on daemon restart unless explicitly paused by the user.
+   */
+  resumePersistedMonitors(): void {
+    for (const pref of this.persistedPrefs.values()) {
+      if (pref.paused || !pref.url || !pref.workspacePath) continue;
+      try {
+        if (!fs.existsSync(pref.workspacePath) || !fs.statSync(pref.workspacePath).isDirectory()) continue;
+        const resolved = fs.realpathSync(pref.workspacePath);
+        localUrl(pref.url);
+        this.attachMonitor({ workspacePath: resolved, url: pref.url, viewport: pref.viewport || "desktop" });
+      } catch {
+        // skip stale/invalid persisted entry
+      }
+    }
   }
 
   async close() {
@@ -440,6 +546,7 @@ export class DesktopReview {
     this.keptBaseline.set(k, targetId);
     this.redoStack.delete(k);
     this.lastUndoCheckpoint.delete(k);
+    this.updatePref(root, { keptCheckpointId: targetId });
     return this.list(root);
   }
 
@@ -621,30 +728,57 @@ export class DesktopReview {
     const target = { workspacePath, url, viewport };
     const cp = await this.run(target, "manual", "manual");
     if (args.monitor === true && cp.screenshotHash) {
-      const root = key(workspacePath);
-      this.unwatch(root);
-      const monitor: Monitor = { ...target, sessionId: crypto.randomUUID() };
-      this.monitors.set(root, monitor);
-      try {
-        monitor.watcher = fs.watch(workspacePath, { recursive: true, persistent: false }, (_, file) => {
-          if (
-            !file ||
-            !/\.(?:[cm]?[jt]sx?|html?|css|scss|less|vue|svelte|svg|png|jpe?g|webp|astro)$/i.test(file) ||
-            /(^|[\\/])(?:node_modules|\.git|\.next|coverage|\.cache)([\\/]|$)/.test(file)
-          )
-            return;
-          clearTimeout(monitor.timer);
-          monitor.timer = setTimeout(() => this.onHook(workspacePath, "SourceChange"), 400);
-        });
-        monitor.watcher.on("error", () => {
-          monitor.watcher?.close();
-          monitor.watcher = undefined;
-        });
-      } catch {
-        /* Trusted hooks remain available on filesystems without recursive watch. */
-      }
+      this.attachMonitor(target);
+      this.updatePref(workspacePath, { url, viewport, paused: false });
     }
     return this.list(workspacePath);
+  }
+
+  /**
+   * Automatic zero-click onboarding & watch recovery:
+   * probes live loopback dev servers for the workspace and, unless explicitly paused,
+   * automatically captures the initial baseline and enables live Watching.
+   */
+  async autoConnect(args: Record<string, unknown>, excludePorts: number[] = []) {
+    const workspacePath = rootOf(args.workspacePath);
+    const k = key(workspacePath);
+    const pref = this.persistedPrefs.get(k);
+    const current = this.list(workspacePath);
+    const autoWatchAllowed = args.autoWatch !== false && !pref?.paused;
+
+    // Ensure workspace is registered in recent projects immediately
+    const { project, apps } = discoverWorkspace(workspacePath);
+    this.store.upsertProject(project);
+    for (const app of apps) this.store.upsertApp(app);
+
+    const existingUrl = current.monitoring?.url || pref?.url || current.checkpoints.findLast((c) => c.url)?.url;
+    const preferredUrls = [existingUrl].filter((u): u is string => typeof u === "string" && u.length > 0);
+    const detectedUrl = await probeLiveDevUrl(workspacePath, preferredUrls, excludePorts);
+
+    let autoConnected = false;
+    if (detectedUrl && autoWatchAllowed) {
+      const viewport = current.monitoring?.viewport || pref?.viewport || "desktop";
+      if (!current.monitoring || current.checkpoints.length === 0) {
+        try {
+          const updated = await this.capture({
+            workspacePath,
+            url: detectedUrl,
+            viewport,
+            monitor: true,
+          });
+          autoConnected = true;
+          return { ...updated, detectedUrl, autoConnected };
+        } catch {
+          // Dev server responded but couldn't capture yet (e.g. compiling); return detectedUrl so UI pre-fills it
+        }
+      }
+    }
+
+    return {
+      ...this.list(workspacePath),
+      detectedUrl: detectedUrl ?? existingUrl,
+      autoConnected,
+    };
   }
 
   private unwatch(root: string) {
@@ -657,6 +791,7 @@ export class DesktopReview {
   pause(input: unknown) {
     const root = rootOf(input);
     this.unwatch(key(root));
+    this.updatePref(root, { paused: true });
     return this.list(root);
   }
 

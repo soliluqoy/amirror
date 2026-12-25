@@ -132,10 +132,118 @@ function detectAppInDir(dir: string, projectId: string): AppRecord | null {
     name: (typeof pkg?.name === "string" ? pkg.name : path.basename(dir)) || "web-app",
     rootDir: path.resolve(dir),
     framework,
+    devUrl: inferDevUrlFromDir(dir, pkg, framework),
     startCommand,
     detectionSource,
     active: true,
   };
+}
+
+function inferPortFromText(text: string): number | undefined {
+  const patterns = [
+    /--port(?:=|\s+)(\d{2,5})/i,
+    /(?:^|\s)-p\s+(\d{2,5})\b/i,
+    /\bPORT\s*=\s*(\d{2,5})\b/i,
+    /\bport\s*:\s*(\d{2,5})\b/i,
+  ];
+  for (const re of patterns) {
+    const m = text.match(re);
+    if (m?.[1]) {
+      const p = Number(m[1]);
+      if (p >= 80 && p <= 65535) return p;
+    }
+  }
+  return undefined;
+}
+
+function inferDevUrlFromDir(dir: string, pkg: Record<string, any> | null, framework: string): string | undefined {
+  const scriptBlob = `${pkg?.scripts?.dev || ""} ${pkg?.scripts?.start || ""}`;
+  let port = inferPortFromText(scriptBlob);
+  if (!port) {
+    for (const cfg of ["vite.config.ts", "vite.config.js", "vite.config.mjs", "wrangler.jsonc", "wrangler.toml"]) {
+      const full = path.join(dir, cfg);
+      if (fs.existsSync(full)) {
+        try {
+          port = inferPortFromText(fs.readFileSync(full, "utf8").slice(0, 8000));
+          if (port) break;
+        } catch {
+          // ignore unreadable config
+        }
+      }
+    }
+  }
+  if (!port) {
+    if (framework === "vite") port = 5173;
+    else if (framework === "nextjs" || framework === "nuxt") port = 3000;
+    else if (framework === "astro") port = 4321;
+    else if (framework === "sveltekit") port = 5173;
+  }
+  return port ? `http://127.0.0.1:${port}/` : undefined;
+}
+
+async function probeCandidateUrl(candidate: string, timeoutMs = 280): Promise<string | null> {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(parsed.hostname)) return null;
+    const res = await fetch(parsed.href, {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.body) await res.body.cancel().catch(() => {});
+    if (res.status > 0 && res.status < 500) {
+      const ct = (res.headers.get("content-type") || "").toLowerCase();
+      // Skip JSON-only internal API endpoints or non-web servers when probing generic ports
+      if (ct.includes("text/html") || res.status === 301 || res.status === 302 || res.status === 307 || res.status === 308 || ct === "") {
+        return `${parsed.origin}/`;
+      }
+    }
+  } catch {
+    // port closed or timed out
+  }
+  return null;
+}
+
+/**
+ * Concurrently probes project-hinted and common local dev server ports on loopback
+ * without mutating state. Returns the highest-priority live dev URL, if any.
+ */
+export async function probeLiveDevUrl(
+  workspacePath: string,
+  preferredUrls: string[] = [],
+  excludePorts: number[] = [],
+): Promise<string | undefined> {
+  const excluded = new Set(excludePorts.filter((p) => Number.isInteger(p) && p > 0));
+  const { apps } = discoverWorkspace(workspacePath);
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+
+  const pushCandidate = (raw?: string) => {
+    if (!raw) return;
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(u.hostname)) return;
+      const port = Number(u.port || 80);
+      if (excluded.has(port)) return;
+      const normalized = `${u.origin}/`;
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        candidates.push(normalized);
+      }
+    } catch {
+      // ignore invalid candidate
+    }
+  };
+
+  for (const u of preferredUrls) pushCandidate(u);
+  for (const app of apps) pushCandidate(app.devUrl);
+  for (const port of [5173, 3000, 4321, 8787, 8080, 4173, 5174, 3001, 3002, 5175]) {
+    if (excluded.has(port)) continue;
+    pushCandidate(`http://127.0.0.1:${port}/`);
+  }
+
+  const results = await Promise.all(candidates.map((c) => probeCandidateUrl(c)));
+  return results.find((r): r is string => typeof r === "string");
 }
 
 function expandSimpleWorkspacePattern(root: string, pattern: string): string[] {

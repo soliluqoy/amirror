@@ -35,6 +35,13 @@ dialog::backdrop{background:#030608b0}dialog h2{font-size:18px;margin:0}dialog p
 #inspector{background:#101418;border-bottom:1px solid #2c343b;padding:8px 16px;max-height:22vh;overflow:auto;font:12.5px/1.5 Consolas,monospace}
 .log-row{display:flex;gap:10px;padding:2px 0;border-bottom:1px solid #1d2329}
 .log-row .ok{color:#7cead0}.log-row .bad{color:#ff9eaa}.log-row .meta{color:#8fa0ae;margin-left:auto}
+#targetChips{display:flex;align-items:center;gap:6px;flex:1;min-width:0;overflow-x:auto}
+.t-chip{display:inline-flex;align-items:center;gap:5px;padding:2px 6px 2px 4px;border-radius:999px;background:#1a2b30;border:1px solid #2e5652;font-size:12.5px;color:#d6faf0;max-width:260px;flex:none}
+.t-chip b{display:inline-grid;place-content:center;width:18px;height:18px;border-radius:50%;background:#7cead0;color:#0e2520;font-size:11px;flex:none}
+.t-chip span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.t-chip button{padding:0 4px;border:0;background:transparent;color:#9eb0bc;min-height:auto;font-size:13px}
+.t-chip button:hover{color:#ffb4be;background:transparent}
+#multiBtn{border-style:dashed;flex:none;padding:4px 10px;font-size:12.5px}
 </style>
 <header><strong>AMirror</strong><span class="badge" id="providerBadge">__PROVIDER_LABEL__</span><span class="badge fs" id="fsBadge" hidden>Full-stack</span><span class="dot" id="status">Connecting…</span><span id="route" class="grow"></span>
 <div id="items" aria-label="Source changes"></div><button id="refresh" title="Reload original site">Reload</button><button id="live" aria-pressed="true">Browse &amp; edit</button><button id="history" aria-pressed="false">History</button></header>
@@ -55,10 +62,10 @@ dialog::backdrop{background:#030608b0}dialog h2{font-size:18px;margin:0}dialog p
 <p id="notice">Connecting to the local site…</p>
 <div id="stage"><iframe title="Live workbench" id="work" hidden></iframe><iframe title="Interactive test" id="trial" sandbox="allow-scripts" referrerpolicy="no-referrer" hidden></iframe></div><iframe title="History" id="past" hidden></iframe>
 <footer hidden><form>
-<div class="row"><code id="target"></code><button type="button" id="parent">Select parent</button><button type="button" id="remove" hidden>Remove edit</button><button type="button" id="copy" hidden>Copy CSS</button><button type="button" id="reset">Cancel (Esc)</button></div>
+<div class="row"><div id="targetChips"></div><code id="target" hidden></code><button type="button" id="multiBtn" aria-pressed="false" title="Click multiple elements on the right pane (or hold Shift+Click)">+ Multi</button><button type="button" id="parent">Select parent</button><button type="button" id="remove" hidden>Remove edit</button><button type="button" id="copy" hidden>Copy CSS</button><button type="button" id="reset">Cancel (Esc)</button></div>
 <div id="answer" role="status" aria-live="polite" hidden></div>
 <div class="row"><textarea aria-label="Change request" placeholder="Describe the visual, functional, or backend change you want…" rows="1" required maxlength="2000"></textarea><button class="primary" id="ask">Ask __PROVIDER_LABEL__</button></div>
-<small id="note">Sends your request, selector and styles to a separate __PROVIDER_LABEL__ session. CSS previews stay in this tab. Ctrl + Enter to send.</small>
+<small id="note">Sends your request, selector and styles to a separate __PROVIDER_LABEL__ session. Shift+Click (or + Multi) to target multiple elements. Ctrl + Enter to send.</small>
 </form></footer>
 <script type="module">
 const $=id=>document.getElementById(id),work=$("work"),past=$("past"),footer=document.querySelector("footer"),input=document.querySelector("textarea");
@@ -263,9 +270,30 @@ function review(item){
 }
 $("close").onclick=()=>$("review").close();
 for(const action of ["accept","reject","undo"])$(action).onclick=()=>applyDecision(reviewing,action);
-let token,selected,previous={},generation=0,pending=false,ready=false;
+let token,selected,selectedTargets=[],multiMode=false,previous={},generation=0,pending=false,ready=false;
 const pages=new Map();
 let layers=new Map();
+function formatChipLabel(t){
+  const srcTag=t.sourceHint?.componentName
+    ?"<"+t.sourceHint.componentName+">"+(t.sourceHint.file?" ("+t.sourceHint.file.split("/").pop()+(t.sourceHint.line?":"+t.sourceHint.line:"")+")":"")
+    :(t.sourceHint?.file?t.sourceHint.file.split("/").pop()+(t.sourceHint.line?":"+t.sourceHint.line:""):"");
+  return (srcTag||t.selector)+(t.text?" · \""+t.text.slice(0,26)+"\"":"");
+}
+function renderTargetChips(){
+  const wrap=$("targetChips");
+  wrap.replaceChildren();
+  selectedTargets.forEach((t,idx)=>{
+    const chip=document.createElement("span");
+    chip.className="t-chip";
+    chip.title=t.selector;
+    const b=document.createElement("b");b.textContent=String(idx+1);
+    const s=document.createElement("span");s.textContent=formatChipLabel(t);
+    const rm=document.createElement("button");rm.type="button";rm.textContent="×";rm.title="Remove target "+(idx+1);
+    rm.onclick=()=>send("remove-target",{selector:t.selector});
+    chip.append(b,s,rm);
+    wrap.append(chip);
+  });
+}
 function renderLayers(){
   if(sourceMode){$("remove").hidden=$("copy").hidden=true;return}
   $("layers").replaceChildren();
@@ -288,7 +316,8 @@ async function post(path,data={},key=token){
   return res.json();
 }
 function clear(){
-  selected=null;previous={};generation++;footer.hidden=true;input.value="";$("answer").hidden=true;renderLayers();syncRightBar();
+  selected=null;selectedTargets=[];multiMode=false;$("multiBtn").setAttribute("aria-pressed","false");$("multiBtn").textContent="+ Multi";
+  previous={};generation++;footer.hidden=true;input.value="";$("answer").hidden=true;renderTargetChips();renderLayers();syncRightBar();
 }
 function show(live){
   $("stage").hidden=!live;
@@ -302,6 +331,12 @@ $("refresh").onclick=()=>send("reload");
 $("reset").onclick=()=>{clear();send("reset")};
 $("remove").onclick=()=>{layers.delete(selected.selector);send("remove",{selector:selected.selector});clear();send("reset")};
 $("parent").onclick=()=>send("parent");
+$("multiBtn").onclick=()=>{
+  multiMode=!multiMode;
+  $("multiBtn").setAttribute("aria-pressed",String(multiMode));
+  $("multiBtn").textContent=multiMode?"✓ Adding…":"+ Multi";
+  send("multi-mode",{enabled:multiMode});
+};
 $("copy").onclick=async()=>{
   const css=selected.selector+" {\n"+Object.entries(previous).map(([k,v])=>"  "+k+": "+v+";").join("\n")+"\n}";
   try{await navigator.clipboard.writeText(css);$("copy").textContent="Copied";setTimeout(()=>$("copy").textContent="Copy CSS",1300)}
@@ -316,7 +351,7 @@ document.querySelector("form").onsubmit=async e=>{
   e.preventDefault();if(!selected||pending||!input.value.trim())return;
   const id=generation;pending=true;$("ask").disabled=true;input.readOnly=true;answer("Asking "+aiLabel+"…");
   try{
-    const data=await post("/ask",{...selected,previous,route,request:input.value.trim()});
+    const data=await post("/ask",{...selected,...(selectedTargets.length>1?{targets:selectedTargets}:{}),previous,route,request:input.value.trim()});
     if(sourceMode){
       proposals.set(data.id,data);redraw();
       if(id===generation){input.value="";answer(data.reply);review(data)}
@@ -367,12 +402,11 @@ window.addEventListener("message",async e=>{
     }
     if(m.type==="missing")$("status").textContent="Element unavailable";
     if(m.type==="select"){
-      if(m.selector!==selected?.selector){clear();selected={selector:m.selector,tag:m.tag,text:m.text,styles:m.styles,...(m.sourceHint?{sourceHint:m.sourceHint}:{})}}
-      previous=layers.get(m.selector)||{};renderLayers();syncRightBar();
-      const srcTag=m.sourceHint?.componentName
-        ?" <"+m.sourceHint.componentName+">"+(m.sourceHint.file?" ("+m.sourceHint.file.split("/").pop()+(m.sourceHint.line?":"+m.sourceHint.line:"")+")":"")
-        :(m.sourceHint?.file?" ("+m.sourceHint.file.split("/").pop()+(m.sourceHint.line?":"+m.sourceHint.line:"")+")":"");
-      $("target").textContent=m.selector+srcTag+(m.text?" · \""+m.text.slice(0,40)+"\"":"");footer.hidden=false;input.focus();
+      const incoming=Array.isArray(m.targets)&&m.targets.length?m.targets:[{selector:m.selector,tag:m.tag,text:m.text,styles:m.styles,...(m.sourceHint?{sourceHint:m.sourceHint}:{})}];
+      selectedTargets=incoming;
+      selected=incoming[incoming.length-1];
+      previous=layers.get(selected.selector)||{};renderTargetChips();renderLayers();syncRightBar();
+      $("target").textContent=formatChipLabel(selected);footer.hidden=false;input.focus();
     }
     return;
   }

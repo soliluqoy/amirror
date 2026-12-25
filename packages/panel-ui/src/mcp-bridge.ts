@@ -112,7 +112,7 @@ export class McpHostBridge {
   async initialize(): Promise<{ connected: boolean; hostInfo?: unknown }> {
     try {
       const res = (await this.request("ui/initialize", {
-        appInfo: { name: "amirror-panel", version: "0.4.0" },
+        appInfo: { name: "amirror-panel", version: "0.5.0" },
         appCapabilities: {},
         protocolVersion: "2026-01-26",
       })) as Record<string, unknown>;

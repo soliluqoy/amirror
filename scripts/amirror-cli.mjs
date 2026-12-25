@@ -280,9 +280,10 @@ async function cmdPrCard(args) {
     throw new Error("No checkpoints saved for " + workspacePath + ". Run a capture first.");
   }
   const afterCp = afterId ? timeline.checkpoints.find((c) => c.id === afterId) : timeline.checkpoints.at(-1);
+  const baselineId = timeline.keptCheckpointId ?? timeline.keptBaselineId;
   const beforeCp = beforeId
     ? timeline.checkpoints.find((c) => c.id === beforeId)
-    : timeline.checkpoints.find((c) => c.id === timeline.keptBaselineId) ?? timeline.checkpoints[0];
+    : timeline.checkpoints.find((c) => c.id === baselineId) ?? timeline.checkpoints[0];
   if (!beforeCp || !afterCp) throw new Error("Requested checkpoint ID not found.");
 
   const cmpRes = await callLocalService(

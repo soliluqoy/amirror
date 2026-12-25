@@ -23,6 +23,7 @@ const PR_CARD_SCRIPT_PATH = path.join(REPO_ROOT, "scripts", "pr-card.mjs");
 
 const PANEL_URI = "ui://vcr/panel.html";
 const PANEL_MIME = "text/html;profile=mcp-app";
+const EXPECTED_SERVICE_VERSION = "0.5.1";
 const activeViewers = new Set<ChildProcess>();
 
 function cleanupViewers() {
@@ -40,7 +41,18 @@ process.on("exit", cleanupViewers);
 async function ensureLocalServiceRunning(): Promise<void> {
   try {
     const pong = await callLocalService("ping", {}, { timeoutMs: 800 });
-    if (pong.ok) return;
+    const res = pong.result as { pid?: number; serviceVersion?: string } | undefined;
+    if (pong.ok && res?.serviceVersion === EXPECTED_SERVICE_VERSION) return;
+    if (pong.ok && res?.pid && res.pid !== process.pid) {
+      // Stale daemon from an earlier build — request graceful shutdown, else terminate cleanly
+      await callLocalService("shutdown", {}, { timeoutMs: 500 }).catch(() => {});
+      try {
+        process.kill(res.pid, "SIGTERM");
+      } catch {
+        // already exited
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
   } catch {
     // Spawn single-per-user background daemon detached
   }
@@ -54,7 +66,7 @@ async function ensureLocalServiceRunning(): Promise<void> {
     });
     child.unref();
 
-    for (let i = 0; i < 15; i++) {
+    for (let i = 0; i < 20; i++) {
       await new Promise((r) => setTimeout(r, 150));
       try {
         const pong = await callLocalService("ping", {}, { timeoutMs: 500 });
@@ -318,6 +330,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         type: "object",
         properties: {
           workspacePath: workspace,
+          autoWatch: { type: "boolean", description: "Automatically detect a running dev server and start watching (default true)." },
         },
       },
       _meta: {
@@ -397,7 +410,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "vcr_attach_selection",
       description:
-        "Attach a selected UI element and its approved comparison context to the current review session while omitting excluded regions.",
+        "Attach one or multiple selected UI elements and their approved comparison context to the current review session while omitting excluded regions.",
       inputSchema: {
         type: "object",
         properties: {
@@ -407,9 +420,21 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           compareBeforeCheckpointId: { type: "string" },
           scope: { type: "string" },
           element: { type: "object" },
+          targets: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                element: { type: "object" },
+                scope: { type: "string" },
+              },
+              required: ["element"],
+            },
+            description: "Multiple selected UI targets with individual scopes.",
+          },
           excludedCount: { type: "number" },
         },
-        required: ["checkpointId", "element"],
+        required: ["checkpointId"],
       },
     },
     {
@@ -564,8 +589,12 @@ async function handleTool(params: { name: string; arguments?: Record<string, unk
           _meta: { ui: { resourceUri: PANEL_URI }, panelOnlyData },
         };
       }
-      const { result } = await service("list_checkpoints", { workspacePath });
-      const panelOnlyData = { workspacePath, data: result };
+      const { result } = await service("auto_connect", {
+        workspacePath,
+        autoWatch: args.autoWatch !== false,
+      });
+      const data = result as any;
+      const panelOnlyData = { workspacePath, data };
       return {
         content: [
           {
@@ -573,8 +602,9 @@ async function handleTool(params: { name: string; arguments?: Record<string, unk
             text:
               "AMirror ready for " +
               path.basename(workspacePath) +
+              (data.autoConnected ? " (auto-connected & watching " + data.detectedUrl + ")" : "") +
               ". Saved checkpoints: " +
-              (result as any).checkpoints.length +
+              (data.checkpoints?.length ?? 0) +
               ".",
           },
         ],
@@ -667,12 +697,22 @@ async function handleTool(params: { name: string; arguments?: Record<string, unk
     }
 
     case "vcr_attach_selection": {
-      const res = await service("attach_selection", args as Record<string, unknown>);
+      const targets = Array.isArray(args.targets) ? args.targets : [];
+      const primaryElement = args.element ?? (targets[0] as any)?.element;
+      if (!primaryElement) {
+        throw new Error("Provide at least one target element to attach.");
+      }
+      const res = await service("attach_selection", {
+        ...args,
+        element: primaryElement,
+        ...(targets.length ? { targets } : {}),
+      } as Record<string, unknown>);
+      const count = targets.length > 0 ? targets.length : 1;
       return {
         content: [
           {
             type: "text",
-            text: `Selection attached for checkpoint ${String(args.checkpointId)} (scope: ${String(
+            text: `${count} target${count === 1 ? "" : "s"} attached for checkpoint ${String(args.checkpointId)} (scope: ${String(
               args.scope || "selected_instance",
             )}, excluded items omitted: ${Number(args.excludedCount || 0)}).`,
           },
@@ -698,6 +738,7 @@ async function handleTool(params: { name: string; arguments?: Record<string, unk
       if (!workspacePath) throw new Error("Provide workspacePath to export a PR card.");
       const timeline = (await service("list_checkpoints", { workspacePath })).result as {
         checkpoints: Array<{ id: string; seq: number }>;
+        keptCheckpointId?: string;
         keptBaselineId?: string;
       };
       if (!timeline.checkpoints || timeline.checkpoints.length === 0) {
@@ -706,9 +747,10 @@ async function handleTool(params: { name: string; arguments?: Record<string, unk
       const afterCp = args.afterCheckpointId
         ? timeline.checkpoints.find((c) => c.id === args.afterCheckpointId)
         : timeline.checkpoints.at(-1);
+      const baselineId = timeline.keptCheckpointId ?? timeline.keptBaselineId;
       const beforeCp = args.beforeCheckpointId
         ? timeline.checkpoints.find((c) => c.id === args.beforeCheckpointId)
-        : timeline.checkpoints.find((c) => c.id === timeline.keptBaselineId) ?? timeline.checkpoints[0];
+        : timeline.checkpoints.find((c) => c.id === baselineId) ?? timeline.checkpoints[0];
       if (!beforeCp || !afterCp) throw new Error("Requested checkpoint ID not found in workspace history.");
       const comparison = (
         await service("compare_checkpoints", {

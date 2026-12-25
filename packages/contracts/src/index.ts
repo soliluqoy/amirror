@@ -186,12 +186,18 @@ export interface DiffResult {
   }>;
 }
 
+export interface SelectedTargetItem {
+  element: ElementNode;
+  scope: EditScope;
+}
+
 export interface SelectionContext {
   projectId: string;
   appId: string;
   checkpointId: string;
   compareBeforeCheckpointId?: string;
   element: ElementNode;
+  targets?: SelectedTargetItem[];
   scope: EditScope;
   note?: string;
   excludedCount: number;
@@ -265,6 +271,7 @@ export interface PipeRequest {
   id: string;
   method:
     | "ping"
+    | "shutdown"
     | "status"
     | "register_project"
     | "record_hook"
@@ -272,6 +279,7 @@ export interface PipeRequest {
     | "record_tab_event"
     | "list_tab_events"
     | "list_checkpoints"
+    | "auto_connect"
     | "capture_page"
     | "pause_capture"
     | "compare_checkpoints"

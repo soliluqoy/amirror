@@ -164,6 +164,11 @@ Native Antigravity integration for **AMirror** (``$runtimeDir``):
 "@
     Write-Utf8NoBom "$PluginDir\README.md" $readme
 
+    # Restart any running AMirror background daemon so the next MCP call spawns the newly built version
+    Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'packages[\\/]service[\\/]dist[\\/]cli\.js' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
     Write-Output "Installed AMirror plugin for Antigravity at $PluginDir (runtime: $runtimeDir, provider: $Provider)"
 } finally {
     Pop-Location

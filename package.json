@@ -21,7 +21,8 @@
     "viewer": "node scripts/viewer.mjs",
     "verify:desktop": "node scripts/verify-desktop.mjs",
     "verify:install": "node scripts/verify-install.mjs",
-    "verify:upgrades": "node scripts/verify-upgrades.mjs"
+    "verify:upgrades": "node scripts/verify-upgrades.mjs",
+    "verify:ux": "node scripts/verify-panel-ux.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
