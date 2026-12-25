@@ -1,0 +1,28 @@
+/* Shared by the self-contained panel and the loopback workbench. */
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#fff,#191d1e);
+  --fg: light-dark(#192728,#edf4f3);
+  --muted: light-dark(#556668,#a2b4b5);
+  --surface: light-dark(#f8faf9,#202627);
+  --surface-2: light-dark(#eef3f2,#2b3335);
+  --line: light-dark(#dce5e3,#344143);
+  --line-hover: light-dark(#a6bab6,#536768);
+  --accent: light-dark(#08796d,#63dfc8);
+  --contrast: light-dark(#fff,#092e29);
+  --accent-soft: light-dark(#e3f6f1,#163c37);
+  --accent-border: light-dark(#95cec2,#28665c);
+  --danger-bg: light-dark(#fff1f0,#402329);
+  --danger-fg: light-dark(#a32a36,#ffb7bd);
+  --danger-line: light-dark(#f4c5c6,#713b43);
+  --warning: light-dark(#895217,#ffcf89);
+  --shadow: 0 8px 28px #0c302414;
+}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+body {font: 14px/1.45 system-ui,"Segoe UI",sans-serif; background:var(--bg); color:var(--fg)}
+.am-mark{display:inline-flex;gap:2px;transform:skew(-12deg);flex:none;margin:0 3px}
+.am-mark::before,.am-mark::after{content:"";width:9px;height:20px;background:var(--accent);border-radius:6px 2px}
+.am-mark::after{opacity:.6;transform:rotate(180deg)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}

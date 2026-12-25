@@ -1,6 +1,6 @@
 {
   "name": "visual-change-review",
-  "version": "0.4.0",
+  "version": "0.6.0",
   "description": "AMirror — live split-screen full-stack sandbox, visual diff review, isolated previews, and 1-click Undo for local web apps.",
   "mcpServers": "./.mcp.json",
   "skills": "./skills/",

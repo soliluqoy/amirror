@@ -28,8 +28,9 @@ const html = `<!doctype html>
   <title>AMirror</title>
   <style>
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #0b1120; color: #e2e8f0; font-size: 13px; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--fg); font-size: 13px; }
     button, select, input { font: inherit; }
+    ${fs.readFileSync(path.join(rootDir, "../../scripts/porcelain.css"), "utf8")}
     ${fs.readFileSync(path.join(rootDir, "src", "panel.css"), "utf8")}
   </style>
 </head>

@@ -9,6 +9,8 @@ interface PendingCall {
 }
 
 export interface HostContext {
+  displayMode?: string;
+  availableDisplayModes?: string[];
   theme?: "light" | "dark";
   styles?: { variables?: Record<string, string> };
 }
@@ -112,8 +114,8 @@ export class McpHostBridge {
   async initialize(): Promise<{ connected: boolean; hostInfo?: unknown }> {
     try {
       const res = (await this.request("ui/initialize", {
-        appInfo: { name: "amirror-panel", version: "0.5.0" },
-        appCapabilities: {},
+        appInfo: { name: "amirror-panel", version: "0.6.0" },
+        appCapabilities: { availableDisplayModes: ["fullscreen"] },
         protocolVersion: "2026-01-26",
       })) as Record<string, unknown>;
       this.connected = true;
@@ -123,6 +125,14 @@ export class McpHostBridge {
         { jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} },
         "*",
       );
+      // Older hosts may start inline despite the resource's display mode.
+      // Ask once at startup so a later manual collapse stays collapsed.
+      if (this.hostContext.displayMode === "inline" &&
+          this.hostContext.availableDisplayModes?.includes("fullscreen")) {
+        void this.request("ui/request-display-mode", { mode: "fullscreen" }).catch(() => {
+          // A declined request must leave the embedded tools usable.
+        });
+      }
       return { connected: true, hostInfo: res };
     } catch {
       this.connected = false;

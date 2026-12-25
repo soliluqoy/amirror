@@ -1,6 +1,7 @@
 // Exercise the installed plugin with a temporary store. --hooks uses a deterministic
 // loopback Responses fixture to trigger the host lifecycle without a live model.
 import assert from "node:assert/strict";
+import { chromium } from "playwright";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import path from "node:path";
@@ -11,7 +12,8 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 const testHooks = process.argv.includes("--hooks");
 const home = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
-const plugin = path.join(home,"plugins/cache/vcr-local/visual-change-review/0.2.0");
+const {version} = JSON.parse(fs.readFileSync("plugin/.codex-plugin/plugin.json"));
+const plugin = path.join(home,"plugins/cache/vcr-local/visual-change-review",version);
 const {cwd} = JSON.parse(fs.readFileSync(path.join(plugin, ".mcp.json"))).mcpServers.visual_change_review;
 const {LocalVcrService} = await import(pathToFileURL(path.join(cwd, "packages/service/dist/index.js")));
 
@@ -78,9 +80,44 @@ try {
   const server="visual_change_review";
   const status = (await call("mcpServerStatus/list",{serverName:server})).data.find(s=>s.name===server);
   const tools=Object.keys(status.tools).sort();
-  assert.equal(tools.length,9);
+  assert.equal(installed.localVersion, version);
+  assert.equal(tools.length,14);
   const panel=await call("mcpServer/resource/read",{server,uri:"ui://vcr/panel.html"});
   assert.ok(panel.contents[0].text.includes('id="root"'));
+  assert.deepEqual(panel.contents[0]._meta["openai/ui"].availableDisplayModes, ["fullscreen"]);
+  const browser = await chromium.launch();
+  try {
+    for (const [displayMode, availableDisplayModes, expected] of [
+      ["inline", ["inline", "fullscreen"], ["fullscreen"]],
+      ["fullscreen", ["fullscreen"], []],
+      ["inline", ["inline"], []],
+    ]) {
+      const page = await browser.newPage();
+      await page.evaluate(({html, hostContext}) => {
+        window.requests = [];
+        window.addEventListener("message", ({source, data: {method, params, id}}) => {
+          if (method === "ui/initialize") {
+            window.modes = params.appCapabilities.availableDisplayModes;
+            source.postMessage({jsonrpc:"2.0", id, result:{hostContext}}, "*");
+          } else if (method === "ui/notifications/initialized") {
+            window.ready = true;
+          } else if (method === "ui/request-display-mode") {
+            window.requests.push(params.mode);
+            source.postMessage({jsonrpc:"2.0", id, result:{mode:params.mode}}, "*");
+          }
+        });
+        const frame = document.createElement("iframe");
+        frame.srcdoc = html;
+        document.body.append(frame);
+      }, {html:panel.contents[0].text, hostContext:{displayMode, availableDisplayModes}});
+      await page.waitForFunction(n => window.ready && window.requests.length >= n, expected.length, {timeout:5000});
+      assert.deepEqual(await page.evaluate(() => window.modes), ["fullscreen"]);
+      assert.deepEqual(await page.evaluate(() => window.requests), expected);
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
   const workspacePath = path.resolve("fixtures/monorepo-app");
   const started=await call("thread/start",{cwd:workspacePath,ephemeral:true,sandbox:"read-only",modelProvider:"vcr_fixture",config:{
     model_providers:{vcr_fixture:{name:"VCR fixture",base_url:"http://127.0.0.1:"+mock.address().port+"/v1",wire_api:"responses",requires_openai_auth:false,request_max_retries:0,stream_max_retries:0}}}});
@@ -121,6 +158,12 @@ try {
   }
   const timeline=(await run("vcr_timeline"))._meta.panelOnlyData.data.checkpoints;
   assert.ok(timeline.length>=2);
+  assert.ok(timeline.every(c=>!c.thumbnail));
+  const images=await run("vcr_timeline",{thumbnailIds:[timeline[0].id]});
+  const frames=images._meta.panelOnlyData.data.checkpoints;
+  assert.ok(frames[0].thumbnail.startsWith("data:image/png;base64,"));
+  assert.ok(!frames[1].thumbnail && !JSON.stringify(images.content).includes("base64"));
+  assert.ok(fs.existsSync(path.join(cwd,"scripts/porcelain.css")));
   if (testHooks) assert.equal(timeline[1].cause,"code_edit");
   const result=await run("vcr_compare",{beforeCheckpointId:timeline[0].id,afterCheckpointId:timeline[1].id});
   const diff=result._meta.panelOnlyData.data;

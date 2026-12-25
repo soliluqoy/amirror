@@ -32,9 +32,13 @@ try {
             Where-Object { $_.Name -match '\.(js|html)$' -and $_.Name -notmatch '\.test\.js$' } |
             Copy-Item -Destination $dest
     }
+    foreach ($file in 'amirror-cli.mjs','viewer.mjs','live-ask.mjs','live-frame.html','live-proxy.mjs','live-ui.html','porcelain.css','postai-preview.mjs','pr-card.mjs','shadow-preview.mjs','source-edits.mjs') {
+        Copy-VcrFile "scripts\$file" $runtime
+    }
     Copy-VcrFile 'packages\isolation\native\VcrAppContainerRunner.cs' $runtime
     Set-Location -LiteralPath $runtime
-    npm.cmd ci --ignore-scripts --omit=dev --prefer-offline --no-audit --no-fund
+    # The live preview and source editor import esbuild at runtime.
+    npm.cmd ci --ignore-scripts --include=dev --prefer-offline --no-audit --no-fund
     if ($LASTEXITCODE) { throw 'Runtime dependency installation failed.' }
     & $node --input-type=module -e "import '@vcr/service'; import '@modelcontextprotocol/sdk/server/index.js'; import { chromium } from 'playwright'; await (await chromium.launch()).close()"
     if ($LASTEXITCODE) { throw 'Runtime preflight failed. Check Playwright Chromium.' }

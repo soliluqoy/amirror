@@ -1,3 +1,4 @@
+import {ElementDetails, SnapshotStrip} from "./ReviewControls.js";
 import React, { useEffect, useRef, useState } from "react";
 import type { ChangeItem, EditScope, ElementNode } from "@vcr/contracts";
 import { McpHostBridge } from "./mcp-bridge.js";
@@ -301,7 +302,10 @@ export function App() {
   const [autoAttach, setAutoAttach] = useState(true);
   const [syncState, setSyncState] = useState<"idle" | "syncing" | "synced" | "fallback">("idle");
   const [syncedSig, setSyncedSig] = useState("");
-  const [lastContextText, setLastContextText] = useState("");
+
+  const [details, setDetails] = useState(false);
+  const restoreDialog = useRef<HTMLDialogElement>(null);
+  const [restoreTarget, setRestoreTarget] = useState<Entry>();
   const [hovered, setHovered] = useState<ElementNode>();
 
   const [active, setActive] = useState<ChangeItem>();
@@ -327,6 +331,11 @@ export function App() {
   const layout = compatible ? mode : mode === "After" ? "After" : "Side by side";
   const raw = layout === "Diff";
 
+  const root = timeline?.workspacePath;
+  const fetchImages = React.useCallback(async (thumbnailIds: string[]) => {
+    const result = await request("vcr_timeline", {workspacePath:root, thumbnailIds});
+    return (result.data as Timeline).checkpoints;
+  }, [root]);
   const entries = timeline?.checkpoints ?? [];
   const liveEntry = entries.findLast((c) => c.visual) ?? entries.at(-1);
   const liveId = liveEntry?.id;
@@ -341,6 +350,8 @@ export function App() {
     setTimeline(data);
     setRefreshError("");
     if (switchedProject) {
+      setShowHistory(false);
+      restoreDialog.current?.close();
       setTargets([]);
       setFocusedIdx(0);
       setVerifyReport(undefined);
@@ -499,7 +510,7 @@ export function App() {
       });
       if (ticket !== syncSeq.current) return;
       const { text, pillLabel } = buildContextPayload(timeline.workspacePath, rightEntry?.url, targetList);
-      setLastContextText(text);
+
       const res = await bridge.updateModelContext(text, pillLabel);
       if (ticket !== syncSeq.current) return;
       if (res.ok) {
@@ -528,6 +539,7 @@ export function App() {
   useEffect(() => {
     window.clearTimeout(autoSyncTimer.current);
     if (!targets.length) {
+      setDetails(false);
       syncSeq.current++;
       lastSyncedSig.current = "";
       setSyncedSig("");
@@ -759,6 +771,7 @@ export function App() {
 
   useEffect(() => {
     function keys(e: KeyboardEvent) {
+      if (restoreDialog.current?.open || e.defaultPrevented) return;
       if (e.ctrlKey || e.metaKey || e.altKey || /INPUT|TEXTAREA|SELECT/.test((e.target as HTMLElement)?.tagName)) return;
       if (e.key === "Escape") {
         if (showProjects) setShowProjects(false);
@@ -910,11 +923,8 @@ export function App() {
               setShowSettings(false);
             }}
           >
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <rect x="2" y="4" width="20" height="16" rx="4" stroke="currentColor" strokeWidth="2" />
-              <path d="M12 2v20" stroke="currentColor" strokeWidth="2" />
-              <path d="M15 8h4v8h-4z" fill="currentColor" />
-            </svg>
+            <span className="am-mark" aria-hidden="true" />
+            {project && <b className="wordmark">AMirror</b>}
             <strong>{project || "AMirror"}</strong>
             <span className="chev">▾</span>
           </button>
@@ -938,6 +948,10 @@ export function App() {
         <div className="actions">
           {ready && !external && (
             <>
+              <details className="more" onBlur={e=>{if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open=false;}}
+                onKeyDown={e=>{if(e.key==="Escape"){e.preventDefault();e.currentTarget.open=false;e.currentTarget.querySelector("summary")?.focus();}}}>
+                <summary aria-label="More tools" title="More tools">•••</summary>
+                <div className="tool-menu" onClick={e=>{if((e.target as HTMLElement).closest("button")) e.currentTarget.closest("details")!.open=false;}}>
               <button
                 className={verifyReport ? (verifyReport.passed ? "tool-btn ok" : "tool-btn warn") : "tool-btn"}
                 disabled={!connected || !url || busyAction === "verify"}
@@ -990,8 +1004,10 @@ export function App() {
                   setShowProjects(false);
                 }}
               >
-                ⚙
+                Settings
               </button>
+                </div>
+              </details>
             </>
           )}
           {external && (
@@ -1045,7 +1061,8 @@ export function App() {
       )}
 
       {setupOpen && (
-        <div className="drawer">
+        <div className="drawer setup">
+          <h2>{ready ? "Capture settings" : "Connect a project"}</h2>
           {!showProjects && !!timeline?.recentProjects?.length && (
             <div className="recent-projects">
               <small>Recent projects</small>
@@ -1169,7 +1186,7 @@ export function App() {
       {ready &&
         (!entries.length ? (
           <div className="empty">
-            <h2>No snapshots yet</h2>
+            <span className="am-mark" aria-hidden="true" /><h2>Capture your first snapshot</h2>
             <small>
               {url
                 ? `Detected ${url} — click Capture & monitor above to begin.`
@@ -1249,8 +1266,59 @@ export function App() {
               </div>
             </div>
 
+            <div className="stage" ref={stage}>
+              <div
+                className={layout === "Split" ? "split" : layout === "Side by side" ? "side" : "single"}
+                style={
+                  layout === "Split"
+                    ? {
+                        width: zoom ? width : "100%",
+                        maxWidth: zoom
+                          ? "none"
+                          : showHistory ? "max(240px, calc((100dvh - 395px) * " + width / height + "))"
+                          : "min(" + Math.max(width, 640) + "px, max(640px, calc((100dvh - 180px) * " + width / height + ")))",
+                      }
+                    : {}
+                }
+              >
+                {(layout === "Split" || layout === "Side by side") && pane(false)}
+                {pane(true)}
+                {layout === "Split" && (
+                  <div
+                    className="divider"
+                    role="slider"
+                    tabIndex={0}
+                    aria-label="Before and after divider"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={split}
+                    style={{ left: "clamp(2px," + split + "%,100% - 2px)" }}
+                    onPointerDown={(e) => {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      drag(e);
+                    }}
+                    onPointerMove={(e) => {
+                      if (e.currentTarget.hasPointerCapture(e.pointerId)) drag(e);
+                    }}
+                    onDoubleClick={() => setSplit(50)}
+                    onKeyDown={(e) => {
+                      const v = ({ ArrowLeft: split - 5, ArrowRight: split + 5, Home: 0, End: 100 } as Record<string, number>)[e.key];
+                      if (v !== undefined) {
+                        e.preventDefault();
+                        setSplit(Math.min(100, Math.max(0, v)));
+                      }
+                    }}
+                  >
+                    <span>‹ ›</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
             {showHistory && (
               <div className="drawer history-bar">
+                <SnapshotStrip key={root} entries={entries} before={before} after={after} fetchImages={fetchImages}
+                  select={(id,side)=>{ setPinned(true); (side==="Before"?setBefore:setAfter)(id); }} />
                 <label className="picker">
                   <span>Before</span>
                   <select
@@ -1303,54 +1371,6 @@ export function App() {
               </div>
             )}
 
-            <div className="stage" ref={stage}>
-              <div
-                className={layout === "Split" ? "split" : layout === "Side by side" ? "side" : "single"}
-                style={
-                  layout === "Split"
-                    ? {
-                        width: zoom ? width : "100%",
-                        maxWidth: zoom
-                          ? "none"
-                          : "min(" + Math.max(width, 640) + "px, max(640px, calc((100dvh - 180px) * " + width / height + ")))",
-                      }
-                    : {}
-                }
-              >
-                {(layout === "Split" || layout === "Side by side") && pane(false)}
-                {pane(true)}
-                {layout === "Split" && (
-                  <div
-                    className="divider"
-                    role="slider"
-                    tabIndex={0}
-                    aria-label="Before and after divider"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={split}
-                    style={{ left: "clamp(2px," + split + "%,100% - 2px)" }}
-                    onPointerDown={(e) => {
-                      e.currentTarget.setPointerCapture(e.pointerId);
-                      drag(e);
-                    }}
-                    onPointerMove={(e) => {
-                      if (e.currentTarget.hasPointerCapture(e.pointerId)) drag(e);
-                    }}
-                    onDoubleClick={() => setSplit(50)}
-                    onKeyDown={(e) => {
-                      const v = ({ ArrowLeft: split - 5, ArrowRight: split + 5, Home: 0, End: 100 } as Record<string, number>)[e.key];
-                      if (v !== undefined) {
-                        e.preventDefault();
-                        setSplit(Math.min(100, Math.max(0, v)));
-                      }
-                    }}
-                  >
-                    <span>‹ ›</span>
-                  </div>
-                )}
-              </div>
-            </div>
-
             {showCodeDiff && fileDiffs.length > 0 && (
               <section className="code-diff" aria-label="Source code differences">
                 {fileDiffs.map((fd) => (
@@ -1400,7 +1420,7 @@ export function App() {
                           onClick={() => setFocusedIdx(idx)}
                         >
                           <span className="t-num">{idx + 1}</span>
-                          <span className="t-label">{targetLabel(t.element)}</span>
+                          <button className="t-label" aria-pressed={idx===focusedIdx} onClick={()=>setFocusedIdx(idx)}>{targetLabel(t.element)}</button>
                           <button
                             className="t-rm"
                             aria-label={`Remove target ${idx + 1}`}
@@ -1424,6 +1444,7 @@ export function App() {
                     </div>
 
                     <div className="dock-controls">
+                      <button className="ghost" aria-expanded={details} onClick={()=>setDetails(!details)}>Details {details?"⌃":"⌄"}</button>
                       {focusedTarget && (
                         <select
                           aria-label="Scope"
@@ -1457,12 +1478,13 @@ export function App() {
                         )
                       )}
 
-                      {syncState === "fallback" && lastContextText && (
+                      {(syncState === "fallback" || !bridge.canUpdateModelContext) && pair && timeline && (
                         <button
                           className="ghost"
-                          onClick={() => {
-                            void navigator.clipboard?.writeText(lastContextText).catch(() => {});
-                            setNotice("Copied target context to clipboard.");
+                          onClick={async () => {
+                            const {text} = buildContextPayload(timeline.workspacePath, rightEntry?.url, targets);
+                            try { await navigator.clipboard.writeText(text); setNotice("Copied selection for chat."); }
+                            catch { setNotice("Copy into chat: " + text); }
                           }}
                         >
                           Copy
@@ -1493,6 +1515,7 @@ export function App() {
                         ✕
                       </button>
                     </div>
+                    {details && focusedTarget && <ElementDetails element={focusedTarget.element}/>}
                   </>
                 ) : (
                   <>
@@ -1544,7 +1567,7 @@ export function App() {
                           <button
                             className="danger"
                             disabled={busyAction === "undo"}
-                            onClick={() => runUndoRedo({ checkpointId: historyRestoreTarget.id, label: "#" + historyRestoreTarget.seq })}
+                            onClick={() => { setRestoreTarget(historyRestoreTarget); restoreDialog.current?.showModal(); }}
                           >
                             ↩ Restore #{historyRestoreTarget.seq}
                           </button>
@@ -1560,6 +1583,17 @@ export function App() {
           </>
         ))}
 
+      <dialog ref={restoreDialog} aria-labelledby="restore-title">
+        <h2 id="restore-title">Restore snapshot #{restoreTarget?.seq}?</h2>
+        <p>This will replace project files with the saved version. Review the comparison before restoring.</p>
+        <div className="row">
+          <button onClick={()=>restoreDialog.current?.close()}>Cancel</button>
+          <button className="danger" disabled={!restoreTarget?.hasSource} onClick={()=>{
+            restoreDialog.current?.close();
+            if(restoreTarget) runUndoRedo({checkpointId:restoreTarget.id,label:"#"+restoreTarget.seq});
+          }}>Restore files</button>
+        </div>
+      </dialog>
       {error && <p role="alert">{error}</p>}
       {notice && (
         <p role="status" aria-live="polite" className="notice">

@@ -1,6 +1,6 @@
 <!doctype html><meta charset="utf-8">
 <style>
-*{box-sizing:border-box}body{margin:0;color:#fff;background:#32373c;display:grid;grid-template-columns:1fr 1fr;gap:4px;height:100dvh;overflow:hidden}
+*{box-sizing:border-box}body{margin:0;color:#fff;background:#32373c;display:grid;grid-template-columns:calc(var(--split,50%) - 2px) minmax(0,1fr);gap:4px;height:100dvh;overflow:hidden}
 iframe{width:100%;height:100%;border:0;background:white;min-width:0}
 </style>
 <iframe title="Original site" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"></iframe>
@@ -208,6 +208,10 @@ site.onload=()=>{
 window.addEventListener("message",e=>{
   if(e.origin!==host||e.source!==parent)return;
   const m=e.data;
+  if(m.type==="split" && Number.isFinite(m.percent)){
+    document.body.style.setProperty("--split",Math.min(80,Math.max(20,m.percent))+"%");
+    requestAnimationFrame(()=>{scroll();paint()});
+  }
   if(m.type==="reset"){multiMode=false;reset();queue()}
   if(m.type==="multi-mode"){multiMode=!!m.enabled}
   if(m.type==="remove-target"){

@@ -97,6 +97,8 @@ function detectAppInDir(dir: string, projectId: string): AppRecord | null {
     if (
       fs.existsSync(path.join(dir, "index.html")) ||
       fs.existsSync(path.join(dir, "public", "index.html")) ||
+      fs.existsSync(path.join(dir, "server.js")) ||
+      fs.existsSync(path.join(dir, "server.mjs")) ||
       fs.existsSync(path.join(dir, "src", "server.mjs")) ||
       fs.existsSync(path.join(dir, "src", "server.js"))
     ) {

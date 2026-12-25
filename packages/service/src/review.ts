@@ -488,7 +488,8 @@ export class DesktopReview {
     });
   }
 
-  list(input: unknown) {
+  list(input: unknown, thumbnailIds?: unknown) {
+    const requested = new Set(Array.isArray(thumbnailIds) ? thumbnailIds.slice(0, 8) : []);
     const root = rootOf(input);
     const k = key(root);
     const monitor = this.monitors.get(k);
@@ -504,6 +505,9 @@ export class DesktopReview {
       viewport: cp.evidence?.viewport,
       visual: !!cp.screenshotHash,
       visualHash: cp.screenshotHash,
+      thumbnail: requested.has(cp.checkpointId) && cp.thumbnailHash && this.store.cas.has(cp.thumbnailHash)
+        ? "data:image/png;base64," + this.store.cas.getBuffer(cp.thumbnailHash).toString("base64")
+        : undefined,
       hasSource: !!cp.sourceManifestHash && this.store.cas.has(cp.sourceManifestHash),
       sourceHash: cp.sourceManifestHash,
     }));

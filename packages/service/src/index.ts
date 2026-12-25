@@ -31,7 +31,7 @@ export interface TabEventRecord {
   elements?: unknown[];
 }
 
-export const SERVICE_PROTOCOL_VERSION = "0.5.1";
+export const SERVICE_PROTOCOL_VERSION = "0.6.0";
 
 export class LocalVcrService {
   readonly pipePath: string;
@@ -357,7 +357,7 @@ export class LocalVcrService {
         return { id: req.id, ok: true, result: this.tabEvents };
 
       case "list_checkpoints":
-        return { id: req.id, ok: true, result: this.review.list(params.workspacePath) };
+        return { id: req.id, ok: true, result: this.review.list(params.workspacePath, params.thumbnailIds) };
       case "auto_connect":
         return { id: req.id, ok: true, result: await this.review.autoConnect(params, [this.bridgePort]) };
       case "capture_page":

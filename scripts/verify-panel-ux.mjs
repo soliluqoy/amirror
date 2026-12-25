@@ -1,3 +1,4 @@
+import {checkWorkbench} from "./verify-porcelain.mjs";
 // End-to-end UX verification for AMirror streamlined side-pane UI:
 //  1. Automatic dev-server detection & zero-click baseline capture + Watching on vcr_open_panel
 //  2. Click-anywhere in Split mode (clicking an element on the LEFT half of the 50% divider selects in 1 click)
@@ -91,11 +92,13 @@ try {
   const page = await browser.newPage({ viewport: { width: 960, height: 820 } });
   page.setDefaultTimeout(15000);
 
+  let declineAttachment = false;
   const attachedHistory = [];
   await page.exposeFunction("hostCall", async (method, params) => {
     if (method === "ui/initialize") return { protocolVersion: params.protocolVersion, hostCapabilities: { updateModelContext: {} } };
     if (method === "tools/call") return callTool(params.name, params.arguments);
     if (method === "ui/update-model-context") {
+      if(declineAttachment) return {isError:true};
       attachedHistory.push({
         text: params.content[0].text,
         label: params.content[0]._meta?.["com.google.antigravity/ui"]?.label,
@@ -159,14 +162,40 @@ try {
   assert.ok(!latestCtx.text.includes("SECRET_PII_NEVER_ATTACH"), "Private data must never be attached");
   console.log("  [PASS] 4. Auto-attach synced all 3 targets to chat with PII redacted");
 
+  await ui.getByRole("button",{name:/^Details/}).click();
+  await ui.locator(".element-details").getByText("Selector").waitFor();
+  for(const width of [360,480,960]){
+    await page.setViewportSize({width,height:820});
+    assert.ok(await ui.locator("body").evaluate(b=>b.scrollWidth<=b.clientWidth),"Panel overflow "+width);
+  }
+  declineAttachment = true;
+  await ui.getByRole("button",{name:/Attached/}).click();
+  await ui.getByRole("button",{name:"Copy",exact:true}).waitFor();
+  assert.equal(await ui.getByRole("button",{name:/Attached/}).count(),0);
+  await ui.getByLabel("Clear selection").click();
+  const history = ui.locator('[title="Compare or browse snapshot history"]');
+  await history.click();
+  await ui.locator(".frames img").first().waitFor();
+  await ui.getByRole("button",{name:"Expand",exact:true}).click();
+  await ui.locator(".frames.expanded button").last().click();
+  await ui.getByRole("button",{name:/Restore #/}).click();
+  await ui.getByRole("button",{name:"Cancel",exact:true}).click();
+  assert.equal(fs.readFileSync(path.join(workspacePath,"index.html"),"utf8"),"<h1>demo v2</h1>");
+  await ui.getByRole("button",{name:"Back to latest"}).click();
+  await history.click();
+  console.log("  [PASS] Responsive details, thumbnails and safe restore cancellation");
+
   // 5. Verify 1-click Verify button right inside the panel header
+  await ui.getByLabel("More tools").click();
   await ui.getByRole("button", { name: "Verify" }).click();
-  await ui.getByText("100✓").waitFor({ state: "visible" });
+  await ui.locator(".verify-drawer").waitFor({state:"visible"});
+  await ui.getByText("100✓").waitFor({state:"attached"});
   if (process.env.AMIRROR_UX_SCREENSHOT) {
     await page.screenshot({ path: process.env.AMIRROR_UX_SCREENSHOT });
   }
   console.log("  [PASS] 5. In-panel 1-click Verify UI ran and rendered 100✓ score");
 
+  await checkWorkbench(browser,workspacePath,"http://127.0.0.1:"+appPort,env);
   // 6. Verify persisted monitor survives service restart
   await service.stop();
   service = new LocalVcrService({ storeDir, pipePath });
@@ -175,7 +204,7 @@ try {
   assert.ok(afterRestart._meta.panelOnlyData.data.monitoring, "Watching state must persist across service restart");
   console.log("  [PASS] 6. Persisted Watching monitor survived daemon restart");
 
-  console.log("\nALL 6 STREAMLINED PANEL UX & MULTI-TARGET CHECKS PASSED!");
+  console.log("\nALL PANEL AND WORKBENCH CHECKS PASSED!");
 } finally {
   await browser?.close();
   await client.close().catch(() => {});

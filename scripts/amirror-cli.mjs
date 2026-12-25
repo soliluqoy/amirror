@@ -31,7 +31,7 @@ function getFlag(args, name, fallback = undefined) {
 }
 
 function printHelp() {
-  console.log(`AMirror CLI v0.5.0 — Live Split Full-Stack Sandbox & Visual Diff
+  console.log(`AMirror CLI v0.6.0 — Live Split Full-Stack Sandbox & Visual Diff
 
 Usage:
   amirror init [--host antigravity|claude|codex|cursor|print] [--provider auto|agy|codex] [--no-hooks]
@@ -86,7 +86,7 @@ function buildAntigravityAssets(provider, noHooks) {
   const pluginJson = {
     name: "amirror",
     displayName: "AMirror",
-    version: "0.5.0",
+    version: "0.6.0",
     description:
       "AMirror — live split-screen full-stack sandbox, visual and code diff review, closed-loop UI verification, PR evidence cards, and 1-click Undo.",
     logo: "assets/logo.svg",

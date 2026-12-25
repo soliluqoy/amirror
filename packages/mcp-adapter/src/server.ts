@@ -23,7 +23,7 @@ const PR_CARD_SCRIPT_PATH = path.join(REPO_ROOT, "scripts", "pr-card.mjs");
 
 const PANEL_URI = "ui://vcr/panel.html";
 const PANEL_MIME = "text/html;profile=mcp-app";
-const EXPECTED_SERVICE_VERSION = "0.5.1";
+const EXPECTED_SERVICE_VERSION = "0.6.0";
 const activeViewers = new Set<ChildProcess>();
 
 function cleanupViewers() {
@@ -218,7 +218,7 @@ const reviewTools = [
   {
     name: "vcr_timeline",
     description: "List saved visual checkpoints for a project.",
-    inputSchema: { type: "object", properties: { workspacePath: workspace }, required: ["workspacePath"] },
+    inputSchema: { type: "object", properties: { workspacePath: workspace, thumbnailIds: {type:"array", maxItems:8, items:{type:"string"}} }, required: ["workspacePath"] },
   },
   {
     name: "vcr_pause",
@@ -274,7 +274,7 @@ const reviewTools = [
 ];
 
 const server = new Server(
-  { name: "amirror", version: "0.4.0" },
+  { name: "amirror", version: "0.6.0" },
   {
     capabilities: {
       tools: {},
@@ -309,6 +309,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
         mimeType: PANEL_MIME,
         text: html,
         _meta: {
+          "openai/ui": { availableDisplayModes: ["fullscreen"] },
           ui: {
             prefersBorder: true,
             csp: { connectDomains: [], frameDomains: [] },

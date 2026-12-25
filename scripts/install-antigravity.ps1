@@ -49,7 +49,7 @@ try {
                 Where-Object { $_.Name -match '\.(js|html)$' -and $_.Name -notmatch '\.test\.js$' } |
                 Copy-Item -Destination $dest -Force
         }
-        foreach ($scriptFile in 'viewer.mjs', 'live-ask.mjs', 'live-proxy.mjs', 'live-ui.html', 'live-frame.html', 'source-edits.mjs', 'shadow-preview.mjs', 'postai-preview.mjs', 'pr-card.mjs', 'amirror-cli.mjs') {
+        foreach ($scriptFile in 'viewer.mjs', 'live-ask.mjs', 'live-proxy.mjs', 'live-ui.html', 'porcelain.css', 'live-frame.html', 'source-edits.mjs', 'shadow-preview.mjs', 'postai-preview.mjs', 'pr-card.mjs', 'amirror-cli.mjs') {
             if (Test-Path -LiteralPath "$root\scripts\$scriptFile") {
                 Copy-VcrFile "scripts\$scriptFile" $runtimeDir
             }

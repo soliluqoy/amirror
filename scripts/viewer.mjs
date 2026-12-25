@@ -142,6 +142,7 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === "GET" && req.url === "/") return send(200, live ?
       fs.readFileSync(new URL("./live-ui.html",import.meta.url),"utf8")
+        .replace("/* porcelain */",fs.readFileSync(new URL("./porcelain.css",import.meta.url),"utf8"))
         .replace("__APP_ORIGIN__",live)
         .replace("__SOURCE_MODE__",String(!!queue))
         .replace("__TEST_MODE__",String(canTest))
@@ -159,7 +160,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.headers.authorization !== "Bearer " + session) return send(403);
     lastUsed = Date.now();
-    if (req.url === "/history") return send(200, JSON.stringify(await read("list_checkpoints")));
+    const historyRequest = req.url === "/history";
     if (live && req.url==="/ping") return send(200,"{}");
     if(queue && req.url==="/proposals")return send(200,JSON.stringify(queue.list()));
     const decision=queue && req.url==="/decision";
@@ -167,7 +168,7 @@ const server = http.createServer(async (req, res) => {
     if(canTest && req.url==="/stop-test"){stopPreview();return send(200,"{}")}
     if(canTest && req.url==="/test-logs"){return send(200,JSON.stringify(preview?preview.getLogs():{api:[],backend:[]}))}
     const requestChange=live && req.url==="/ask";
-    if (req.url !== "/compare" && !requestChange && !decision && !test) return send(404);
+    if (!historyRequest && req.url !== "/compare" && !requestChange && !decision && !test) return send(404);
     let body = "";
     req.setEncoding("utf8");
     for await (const chunk of req) {
@@ -175,7 +176,8 @@ const server = http.createServer(async (req, res) => {
       if (body.length > (requestChange ? 20000 : 8192)) return send(413);
     }
     let ids;
-    try { ids = JSON.parse(body); } catch { return send(400); }
+    try { ids = JSON.parse(body || "{}"); } catch { return send(400); }
+    if (historyRequest) return send(200, JSON.stringify(await read("list_checkpoints", {thumbnailIds:ids?.thumbnailIds})));
     if(test){
       if(building)return send(429);
       building=true;
