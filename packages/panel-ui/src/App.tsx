@@ -37,6 +37,7 @@ interface Timeline {
   redoLabel?: string;
   detectedUrl?: string;
   autoConnected?: boolean;
+  blockedSessionOrigin?: string;
   recentProjects?: RecentProject[];
   monitoring?: { url: string; viewport: string; busy: boolean; error?: string };
   checkpoints: Entry[];
@@ -154,6 +155,7 @@ function timelineSignature(t: Timeline): string {
     t.canRedo ? 1 : 0,
     t.redoLabel ?? "",
     t.detectedUrl ?? "",
+    t.blockedSessionOrigin ?? "",
     mon,
     t.checkpoints.length,
     last ? `${last.id}|${last.seq}|${last.visualHash ?? ""}|${last.sourceHash ?? ""}|${last.completeness}` : "",
@@ -762,6 +764,25 @@ export function App() {
         setRefreshError("");
       } else {
         load(result.data as Timeline);
+      }
+    });
+  }
+
+  function allowSessionOrigin() {
+    const targetUrl = timeline?.monitoring?.url || url || timeline?.blockedSessionOrigin;
+    if (!workspace.trim() || !targetUrl) return;
+    void perform("allow-session", async () => {
+      const result = await request("vcr_allow_session_origin", {
+        workspacePath: workspace.trim(),
+        url: targetUrl,
+        viewport,
+        monitor: !!timeline?.monitoring,
+      });
+      load(result.data as Timeline);
+      try {
+        setNotice(`Allowed session bootstrap for ${new URL(targetUrl).origin} and re-captured.`);
+      } catch {
+        setNotice("Allowed session bootstrap and re-captured.");
       }
     });
   }
@@ -1682,10 +1703,38 @@ export function App() {
       )}
 
       {refreshError && <p role="alert">{refreshError}</p>}
-      {timeline?.monitoring?.error && <p role="alert">{timeline.monitoring.error}</p>}
+      {timeline?.monitoring?.error && (
+        <p role="alert" className="alert-row">
+          <span>{timeline.monitoring.error}</span>
+          {connected &&
+            (timeline.blockedSessionOrigin ||
+              /writes are blocked by default|POST \/api\/session/i.test(timeline.monitoring.error)) && (
+              <button
+                type="button"
+                className="ghost"
+                disabled={busyAction === "allow-session"}
+                onClick={allowSessionOrigin}
+              >
+                {busyAction === "allow-session" ? "Allowing…" : "Allow session & retry"}
+              </button>
+            )}
+        </p>
+      )}
       {error && (
         <p role="alert" className="alert-row">
           <span>{error}</span>
+          {connected &&
+            (timeline?.blockedSessionOrigin || /writes are blocked by default|POST \/api\/session/i.test(error)) &&
+            (timeline?.monitoring?.url || url || timeline?.blockedSessionOrigin) && (
+              <button
+                type="button"
+                className="ghost"
+                disabled={busyAction === "allow-session"}
+                onClick={allowSessionOrigin}
+              >
+                {busyAction === "allow-session" ? "Allowing…" : "Allow session & retry"}
+              </button>
+            )}
           {!connected && (
             <button type="button" className="ghost" onClick={() => void retryConnect()}>
               Retry connection

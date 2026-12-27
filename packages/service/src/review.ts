@@ -295,6 +295,7 @@ export class DesktopReview {
   private monitors = new Map<string, Monitor>();
   private jobs = new Set<Promise<unknown>>();
   private cookies = new Map<string, Cookie>();
+  private blockedSessionOrigins = new Map<string, string>();
   private keptBaseline = new Map<string, string>();
   private undoStack = new Map<string, Array<{ manifestHash: string; checkpointId?: string; label: string }>>();
   private redoStack = new Map<string, Array<{ manifestHash: string; label: string }>>();
@@ -686,6 +687,7 @@ export class DesktopReview {
       canRedo: redoList.length > 0,
       redoLabel: redoList.at(-1)?.label,
       recentProjects: this.recentProjects(),
+      blockedSessionOrigin: this.blockedSessionOrigins.get(k),
       monitoring: monitor && {
         url: monitor.url,
         viewport: monitor.viewport,
@@ -959,6 +961,45 @@ export class DesktopReview {
     return this.list(root);
   }
 
+  async allowSessionOrigin(args: Record<string, unknown>) {
+    const root = rootOf(args.workspacePath);
+    const k = key(root);
+    const monitor = this.monitors.get(k);
+    const rawUrl = args.url ?? args.origin ?? monitor?.url ?? this.blockedSessionOrigins.get(k);
+    const url = localUrl(rawUrl);
+    const cookie =
+      typeof args.cookie === "string" && /^[\w-]+$/.test(args.cookie)
+        ? args.cookie
+        : "*";
+    const configPath = path.join(this.dir, "session-origins.json");
+    let entries: Array<Record<string, unknown>> = [];
+    try {
+      if (fs.existsSync(configPath)) {
+        const parsed: unknown = JSON.parse(fs.readFileSync(configPath, "utf8"));
+        if (Array.isArray(parsed)) entries = parsed.filter((e): e is Record<string, unknown> => !!e && typeof e === "object");
+      }
+    } catch {
+      entries = [];
+    }
+    const idx = entries.findIndex(
+      (e) => typeof e.workspacePath === "string" && key(e.workspacePath) === k && e.origin === url.origin,
+    );
+    const nextEntry = { workspacePath: root, origin: url.origin, cookie };
+    if (idx >= 0) entries[idx] = nextEntry;
+    else entries.push(nextEntry);
+    fs.mkdirSync(this.dir, { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify(entries, null, 2) + "\n", "utf8");
+    this.blockedSessionOrigins.delete(k);
+    if (monitor) monitor.error = undefined;
+    if (args.retry === false) return this.list(root);
+    return await this.capture({
+      workspacePath: root,
+      url: url.href,
+      viewport: typeof args.viewport === "string" && args.viewport ? args.viewport : monitor?.viewport ?? "desktop",
+      monitor: typeof args.monitor === "boolean" ? args.monitor : !!monitor,
+    });
+  }
+
   onHook(input: string, event: string) {
     if (!this.monitors.size || !["PostToolUse", "Stop", "SourceChange"].includes(event)) return;
     const root = key(rootOf(input));
@@ -1003,17 +1044,25 @@ export class DesktopReview {
     const sourceManifestHash = this.saveSourceSnapshot(target.workspacePath);
     // Opt-in lives outside the repository. A checked-out project cannot opt itself in.
     const config = path.join(this.dir, "session-origins.json");
-    const entries: unknown = fs.existsSync(config) ? JSON.parse(fs.readFileSync(config, "utf8")) : [];
+    let entries: unknown = [];
+    try {
+      entries = fs.existsSync(config) ? JSON.parse(fs.readFileSync(config, "utf8")) : [];
+    } catch {
+      entries = [];
+    }
+    const targetKey = key(target.workspacePath);
     const session =
       Array.isArray(entries) &&
       entries.find(
         (e) =>
-          e?.workspacePath === target.workspacePath &&
+          typeof e?.workspacePath === "string" &&
+          key(e.workspacePath) === targetKey &&
           e.origin === url.origin &&
-          typeof e.cookie === "string" &&
-          /^[\w-]+$/.test(e.cookie),
+          (e.cookie === undefined ||
+            e.cookie === "*" ||
+            (typeof e.cookie === "string" && /^[\w-]+$/.test(e.cookie))),
       );
-    const cookieKey = JSON.stringify([appId, session?.cookie]);
+    const cookieKey = JSON.stringify([appId, session?.cookie ?? "*"]);
     const browser = await this.acquireBrowser();
     let context: Awaited<ReturnType<Browser["newContext"]>> | null = null;
     try {
@@ -1025,18 +1074,19 @@ export class DesktopReview {
       const cookie = session && this.cookies.get(cookieKey);
       if (cookie) await context.addCookies([cookie]);
       let attempted = false,
-        sessionFailed = false;
+        sessionFailed = false,
+        blockedSessionPost = false;
       // Fetch redirects as responses so every hop is checked before following it.
       await context.route("**/*", async (route) => {
         const request = route.request();
-        const bootstrap =
-          session &&
-          !attempted &&
+        const isSessionPost =
           request.method() === "POST" &&
           request.url() === url.origin + "/api/session" &&
           request.headers().origin === url.origin &&
           request.headers()["content-type"] === "application/json" &&
           request.postData() === "{}";
+        const bootstrap = session && !attempted && isSessionPost;
+        if (isSessionPost && !session) blockedSessionPost = true;
         if (
           new URL(request.url()).origin !== url.origin ||
           (!bootstrap && !["GET", "HEAD"].includes(request.method()))
@@ -1063,7 +1113,11 @@ export class DesktopReview {
         throw new Error("Cannot capture local page (HTTP " + (response?.status() ?? "unavailable") + ").");
       await page.waitForLoadState("networkidle", { timeout: 4500 }).catch(() => {});
       if (attempted) {
-        const current = (await context.cookies(url.origin + "/api/session")).find((c) => c.name === session.cookie);
+        const sessionCookies = await context.cookies(url.origin + "/api/session");
+        const current =
+          session.cookie && session.cookie !== "*"
+            ? sessionCookies.find((c) => c.name === session.cookie)
+            : sessionCookies[0];
         if (!current || sessionFailed)
           throw new Error("Session initialization failed. Check the configured cookie and local app.");
         this.cookies.set(cookieKey, current);
@@ -1074,10 +1128,18 @@ export class DesktopReview {
           body,
         ) ||
         (!body && !(await page.locator("img,svg,canvas,video,iframe,[role=img]").count()))
-      )
+      ) {
+        if (blockedSessionPost) {
+          this.blockedSessionOrigins.set(targetKey, url.origin);
+          throw new Error(
+            `Page did not render because POST /api/session was blocked (writes are blocked by default). Allow session for ${url.origin} to capture.`,
+          );
+        }
         throw new Error(
           "Page did not render. Check API availability and session configuration. Writes are blocked by default.",
         );
+      }
+      this.blockedSessionOrigins.delete(targetKey);
       const passwordRule: PrivacyRule = {
         id: "default-sensitive",
         projectId,

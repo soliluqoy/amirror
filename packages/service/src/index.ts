@@ -435,6 +435,8 @@ export class LocalVcrService {
         return { id: req.id, ok: true, result: await this.review.capture(params) };
       case "pause_capture":
         return { id: req.id, ok: true, result: this.review.pause(params.workspacePath) };
+      case "allow_session_origin":
+        return { id: req.id, ok: true, result: await this.review.allowSessionOrigin(params) };
       case "compare_checkpoints":
         return { id: req.id, ok: true, result: await this.review.compare(params) };
       case "restore_checkpoint":

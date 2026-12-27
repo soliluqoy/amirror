@@ -257,6 +257,7 @@ const reviewMethods = {
   vcr_compare: "compare_checkpoints",
   vcr_pause: "pause_capture",
   vcr_keep_checkpoint: "keep_checkpoint",
+  vcr_allow_session_origin: "allow_session_origin",
 } as const;
 
 const workspace = { type: "string", description: "Absolute path of the local project being reviewed" };
@@ -291,6 +292,25 @@ const reviewTools = [
     description: "Stop automatic recording for this project.",
     inputSchema: { type: "object", properties: { workspacePath: workspace }, required: ["workspacePath"] },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "vcr_allow_session_origin",
+    description:
+      "Explicit user opt-in from the AMirror UI to allow POST /api/session for a local loopback dev origin in session-origins.json and retry capture.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspacePath: workspace,
+        url: { type: "string" },
+        origin: { type: "string" },
+        viewport: { type: "string", enum: ["desktop", "tablet", "mobile"] },
+        monitor: { type: "boolean" },
+        cookie: { type: "string" },
+      },
+      required: ["workspacePath"],
+    },
+    annotations: mutatingSafeAnnotations,
+    _meta: { ui: { resourceUri: PANEL_URI, visibility: ["app"] } },
   },
   {
     name: "vcr_compare",

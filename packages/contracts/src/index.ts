@@ -282,6 +282,7 @@ export interface PipeRequest {
     | "auto_connect"
     | "capture_page"
     | "pause_capture"
+    | "allow_session_origin"
     | "compare_checkpoints"
     | "restore_checkpoint"
     | "keep_checkpoint"
