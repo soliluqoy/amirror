@@ -32,25 +32,45 @@ Watch local web apps as you edit, compare visual and line-level code diffs with 
 ## Quick Start
 
 ### Requirements
-- Node.js 24+
-- Playwright Chromium (`npx playwright install chromium` if not already installed)
-- Antigravity (`agy`) and/or Codex (`codex`) CLI for live workbench edit proposals
+- **Node.js 24+**
+- **Antigravity** (and/or Codex Desktop)
 
-### Build & Test
+### One-Line Install for Antigravity (Recommended)
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/soliluqoy/amirror/main/install.ps1 | iex
+```
+
+**macOS / Linux:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/soliluqoy/amirror/main/install.sh | bash
+```
+
+This downloads the latest prebuilt Antigravity plugin bundle from GitHub Releases (or builds from `main` if no release is published yet), installs runtime dependencies and Playwright Chromium, and registers the self-contained plugin at `~/.gemini/config/plugins/amirror` using portable `${PLUGIN_ROOT}` paths.
+
+Optional environment flags:
+- `AMIRROR_VERSION=v0.6.0` (or `main`) — pin a release tag or build from a branch
+- `AMIRROR_NO_HOOKS=1` — install without lifecycle hooks
+- `AMIRROR_SKIP_BROWSER=1` — skip `playwright install chromium`
+
+### Local Development Install (From a Cloned Repo)
 
 ```powershell
 npm install
 npm run build
 npm test
-```
-
-### Install in Antigravity
-
-```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install-antigravity.ps1
 ```
 
-This builds all packages and installs the native Antigravity plugin bundle (`plugin.json`, `mcp_config.json`, `hooks.json`, `skills/amirror/SKILL.md`, and `assets/logo.svg`) to `%USERPROFILE%\.gemini\config\plugins\amirror`. Pass `-Snapshot` to install a self-contained runtime snapshot under `%LOCALAPPDATA%\AMirrorAntigravity`.
+To package and validate the standalone Antigravity release zip locally:
+
+```powershell
+npm run pack:antigravity
+agy plugin validate .vcr-tmp/amirror-antigravity.zip --strict
+```
+
+Pushing a version tag (e.g. `git tag v0.6.0 && git push --tags`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build and publish `amirror-antigravity.zip` to GitHub Releases automatically.
 
 ### Install in Codex Desktop
 

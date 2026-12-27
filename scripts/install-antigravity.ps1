@@ -37,7 +37,7 @@ try {
 
     $runtimeDir = $root
     if ($Snapshot) {
-        $runtimeDir = Join-Path $SnapshotRoot ('runtime-0.5.0-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+        $runtimeDir = Join-Path $SnapshotRoot ('runtime-0.6.0-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
         foreach ($file in 'package.json', 'package-lock.json', 'fixtures\checkout-app\package.json') {
             Copy-VcrFile $file $runtimeDir
         }
@@ -80,14 +80,19 @@ try {
     $pluginManifest = [ordered]@{
         name             = 'amirror'
         displayName      = 'AMirror'
-        version          = '0.5.0'
-        description      = 'AMirror — live split-screen full-stack sandbox, visual and code diff review, closed-loop UI verification, PR evidence cards, and 1-click Undo.'
+        version          = '0.6.0'
+        description      = 'Live split-screen full-stack sandbox, visual and code diff review, closed-loop UI verification, PR evidence cards, and 1-click Undo.'
+        author           = [ordered]@{
+            name = 'AMirror'
+            url  = 'https://github.com/soliluqoy/amirror'
+        }
+        homepage         = 'https://github.com/soliluqoy/amirror'
+        repository       = 'https://github.com/soliluqoy/amirror'
         logo             = 'assets/logo.svg'
         suggestedPrompts = @(
             'Open AMirror for this project and watch live changes',
             'Launch the AMirror live split workbench for my local dev server',
-            'Run AMirror UI verification across desktop and mobile',
-            'Export an AMirror Visual PR Evidence Card for this workspace'
+            'Run AMirror UI verification across desktop and mobile'
         )
     }
     Write-VcrJson "$PluginDir\plugin.json" $pluginManifest
@@ -114,7 +119,7 @@ try {
             )
             PreToolUse   = @(
                 [ordered]@{
-                    matcher = 'edit_file|write_file|run_command'
+                    matcher = 'edit_file|write_file|run_command|replace_file_content|multi_replace_file_content|write_to_file|notebook_edit'
                     hooks   = @(
                         [ordered]@{ type = 'command'; command = "$hookBase PreToolUse"; timeout = 5 }
                     )
@@ -122,7 +127,7 @@ try {
             )
             PostToolUse  = @(
                 [ordered]@{
-                    matcher = 'edit_file|write_file|run_command'
+                    matcher = 'edit_file|write_file|run_command|replace_file_content|multi_replace_file_content|write_to_file|notebook_edit'
                     hooks   = @(
                         [ordered]@{ type = 'command'; command = "$hookBase PostToolUse"; timeout = 5 }
                     )

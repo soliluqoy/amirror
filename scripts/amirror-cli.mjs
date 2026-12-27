@@ -131,13 +131,18 @@ function buildAntigravityAssets(provider, noHooks) {
     displayName: "AMirror",
     version: "0.6.0",
     description:
-      "AMirror — live split-screen full-stack sandbox, visual and code diff review, closed-loop UI verification, PR evidence cards, and 1-click Undo.",
+      "Live split-screen full-stack sandbox, visual and code diff review, closed-loop UI verification, PR evidence cards, and 1-click Undo.",
+    author: {
+      name: "AMirror",
+      url: "https://github.com/soliluqoy/amirror",
+    },
+    homepage: "https://github.com/soliluqoy/amirror",
+    repository: "https://github.com/soliluqoy/amirror",
     logo: "assets/logo.svg",
     suggestedPrompts: [
       "Open AMirror for this project and watch live changes",
       "Launch the AMirror live split workbench for my local dev server",
       "Run AMirror UI verification across desktop and mobile",
-      "Export an AMirror Visual PR Evidence Card for this workspace",
     ],
   };
 
@@ -162,13 +167,13 @@ function buildAntigravityAssets(provider, noHooks) {
           SessionStart: [{ type: "command", command: `${hookBase} SessionStart`, timeout: 5 }],
           PreToolUse: [
             {
-              matcher: "edit_file|write_file|run_command",
+              matcher: "edit_file|write_file|run_command|replace_file_content|multi_replace_file_content|write_to_file|notebook_edit",
               hooks: [{ type: "command", command: `${hookBase} PreToolUse`, timeout: 5 }],
             },
           ],
           PostToolUse: [
             {
-              matcher: "edit_file|write_file|run_command",
+              matcher: "edit_file|write_file|run_command|replace_file_content|multi_replace_file_content|write_to_file|notebook_edit",
               hooks: [{ type: "command", command: `${hookBase} PostToolUse`, timeout: 5 }],
             },
           ],
