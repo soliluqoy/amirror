@@ -13,6 +13,64 @@ export interface SourceMappingResult {
   note: string;
 }
 
+interface CachedSourceFile {
+  absPath: string;
+  relPath: string;
+  content?: string;
+  lines?: string[];
+}
+
+export interface WorkspaceSourceIndex {
+  absRoot: string;
+  files: CachedSourceFile[];
+}
+
+const SKIP_SOURCE_DIRS = new Set([
+  "node_modules",
+  ".git",
+  "dist",
+  "build",
+  ".next",
+  ".nuxt",
+  ".svelte-kit",
+  ".wrangler",
+  "out",
+  "coverage",
+  ".cache",
+]);
+
+/**
+ * Walks workspace source files once and lazily caches their text & line arrays
+ * so multi-element source mapping in a diff avoids repeated FS walks and reads.
+ */
+export function createWorkspaceSourceIndex(workspaceRoot: string): WorkspaceSourceIndex {
+  const absRoot = path.resolve(workspaceRoot);
+  const rawFiles = collectSourceFiles(absRoot);
+  const files: CachedSourceFile[] = rawFiles.map((absPath) => ({
+    absPath,
+    relPath: path.relative(absRoot, absPath).replace(/\\/g, "/"),
+  }));
+  return { absRoot, files };
+}
+
+function getFileContent(entry: CachedSourceFile): string {
+  if (entry.content === undefined) {
+    try {
+      entry.content = fs.readFileSync(entry.absPath, "utf8");
+    } catch {
+      entry.content = "";
+    }
+  }
+  return entry.content;
+}
+
+function getFileLines(entry: CachedSourceFile): string[] {
+  if (entry.lines === undefined) {
+    entry.lines = getFileContent(entry).split(/\r?\n/);
+  }
+  return entry.lines;
+}
+
 /**
  * Searches workspace source files using stable testIds, DOM IDs, and text/component references.
  * Never claims exact source mapping from screen coordinates alone.
@@ -20,10 +78,8 @@ export interface SourceMappingResult {
 export function mapElementToSource(
   workspaceRoot: string,
   element: Pick<ElementNode, "testId" | "domId" | "textSnippet" | "tag" | "selector">,
+  sourceIndex?: WorkspaceSourceIndex,
 ): SourceMappingResult {
-  const absRoot = path.resolve(workspaceRoot);
-  const files = collectSourceFiles(absRoot);
-
   // 1. High-confidence match via data-testid or id attribute
   const probes: Array<{ needle: string; confidence: "high" | "medium" }> = [];
   if (element.testId) {
@@ -38,15 +94,27 @@ export function mapElementToSource(
     probes.push({ needle: element.textSnippet, confidence: "medium" });
   }
 
+  if (probes.length === 0) {
+    return {
+      mapped: false,
+      confidence: "none",
+      affectedInstances: 0,
+      fallbackMode: "region_selection",
+      note: "No reliable source reference found; use region selection instead of guessing from screen coordinates.",
+    };
+  }
+
+  const index = sourceIndex ?? createWorkspaceSourceIndex(workspaceRoot);
+
   for (const probe of probes) {
     const hits: Array<{ file: string; line: number }> = [];
-    for (const file of files) {
-      const content = fs.readFileSync(file, "utf8");
+    for (const file of index.files) {
+      const content = getFileContent(file);
       if (!content.includes(probe.needle)) continue;
-      const lines = content.split(/\r?\n/);
+      const lines = getFileLines(file);
       for (let i = 0; i < lines.length; i++) {
         if (lines[i].includes(probe.needle)) {
-          hits.push({ file: path.relative(absRoot, file).replace(/\\/g, "/"), line: i + 1 });
+          hits.push({ file: file.relPath, line: i + 1 });
         }
       }
     }
@@ -78,12 +146,7 @@ export function mapElementToSource(
 function collectSourceFiles(dir: string, acc: string[] = []): string[] {
   if (!fs.existsSync(dir)) return acc;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (
-      entry.name === "node_modules" ||
-      entry.name === ".git" ||
-      entry.name === "dist" ||
-      entry.name === ".next"
-    ) {
+    if (SKIP_SOURCE_DIRS.has(entry.name)) {
       continue;
     }
     const full = path.join(dir, entry.name);

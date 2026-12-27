@@ -4,7 +4,7 @@
 //   amirror live <workspace> --url <http://127.0.0.1:PORT> [--provider auto|agy|codex] [--no-shadow]
 //   amirror verify <workspace> --url <http://127.0.0.1:PORT> [--viewports desktop,mobile] [--json]
 //   amirror pr-card <workspace> [--out <dir>] [--before <id>] [--after <id>]
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,11 +23,54 @@ function toSlash(p) {
 }
 
 function getFlag(args, name, fallback = undefined) {
-  const idx = args.indexOf(name);
-  if (idx === -1) return fallback;
-  const next = args[idx + 1];
-  if (!next || next.startsWith("--")) return fallback;
-  return next;
+  const prefix = name + "=";
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === name) {
+      const next = args[i + 1];
+      if (!next || next.startsWith("--")) return fallback;
+      return next;
+    }
+    if (arg.startsWith(prefix)) {
+      return arg.slice(prefix.length) || fallback;
+    }
+  }
+  return fallback;
+}
+
+function getPositionalArgs(args, valueFlags) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith("--")) {
+      if (!arg.includes("=") && valueFlags.includes(arg)) i++;
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+const COMMON_DEV_PORTS = [5173, 3000, 4321, 5174, 8080, 8787, 4173, 8000, 3001];
+
+async function probeLocalDevUrl() {
+  const checks = COMMON_DEV_PORTS.map(async (port) => {
+    const origin = `http://127.0.0.1:${port}`;
+    try {
+      const res = await fetch(origin + "/", { method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(450) });
+      if (res.status > 0 && res.status < 500) return origin;
+    } catch {
+      // not listening
+    }
+    return null;
+  });
+  const results = await Promise.all(checks);
+  return results.find(Boolean) || null;
+}
+
+function openInBrowser(target) {
+  const opener = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open";
+  execFile(opener, [target], { windowsHide: true }, () => {});
 }
 
 function printHelp() {
@@ -37,14 +80,14 @@ Usage:
   amirror init [--host antigravity|claude|codex|cursor|print] [--provider auto|agy|codex] [--no-hooks]
       Install or print portable MCP configuration for Antigravity, Claude Code, Codex, or Cursor.
 
-  amirror live [workspace] --url <http://127.0.0.1:PORT> [--provider auto|agy|codex] [--no-shadow]
-      Launch the zero-touch full-window Live Split Workbench with universal full-stack shadow preview.
+  amirror live [workspace] [--url <http://127.0.0.1:PORT>] [--provider auto|agy|codex] [--no-shadow] [--no-open]
+      Launch the zero-touch full-window Live Split Workbench with universal full-stack shadow preview (auto-probes common local ports if --url is omitted).
 
   amirror verify [workspace] --url <http://127.0.0.1:PORT> [--viewports desktop,mobile] [--json]
       Run closed-loop UI verification (console errors, network 4xx/5xx, overflow, broken media, layout shifts).
 
-  amirror pr-card [workspace] [--out <dir>] [--before <id>] [--after <id>] [--publish] [--cloud-url <url>]
-      Export a self-contained interactive Before/After HTML Visual PR Card and GitHub Markdown summary (optionally publishing live to Cloudflare R2).
+  amirror pr-card [workspace] [--out <dir>] [--before <id>] [--after <id>] [--verify <url>] [--open] [--publish] [--cloud-url <url>]
+      Export a self-contained interactive Before/After HTML Visual PR Card and GitHub Markdown summary (optionally verifying UI, opening locally, or publishing to Cloudflare R2).
 `);
 }
 
@@ -213,15 +256,23 @@ function cmdInit(args) {
   );
 }
 
-function cmdLive(args) {
-  const pos = args.filter((a, i) => !a.startsWith("--") && (i === 0 || !["--url", "--provider"].includes(args[i - 1])));
+async function cmdLive(args) {
+  const pos = getPositionalArgs(args, ["--url", "--provider"]);
   const workspace = path.resolve(pos[0] || process.cwd());
-  const url = getFlag(args, "--url");
+  let url = getFlag(args, "--url");
   if (!url) {
-    throw new Error("Provide --url http://127.0.0.1:<port>");
+    url = await probeLocalDevUrl();
+    if (url) {
+      console.log(`Auto-detected local dev server at ${url}`);
+    } else {
+      throw new Error("No local dev server detected on common ports. Provide --url http://127.0.0.1:<port>");
+    }
   }
   const provider = getFlag(args, "--provider", "auto");
-  const viewerArgs = [VIEWER_MJS, workspace, "--live", url, "--source", "--provider", provider, "--open"];
+  const viewerArgs = [VIEWER_MJS, workspace, "--live", url, "--source", "--provider", provider];
+  if (!args.includes("--no-open")) {
+    viewerArgs.push("--open");
+  }
   if (args.includes("--no-shadow")) {
     viewerArgs.push("--no-shadow");
   } else {
@@ -232,7 +283,7 @@ function cmdLive(args) {
 }
 
 async function cmdVerify(args) {
-  const pos = args.filter((a, i) => !a.startsWith("--") && (i === 0 || !["--url", "--viewports"].includes(args[i - 1])));
+  const pos = getPositionalArgs(args, ["--url", "--viewports"]);
   const workspacePath = path.resolve(pos[0] || process.cwd());
   const url = getFlag(args, "--url");
   if (!url) {
@@ -264,11 +315,13 @@ async function cmdVerify(args) {
 }
 
 async function cmdPrCard(args) {
-  const pos = args.filter((a, i) => !a.startsWith("--") && (i === 0 || !["--out", "--before", "--after", "--cloud-url"].includes(args[i - 1])));
+  const pos = getPositionalArgs(args, ["--out", "--before", "--after", "--cloud-url", "--verify"]);
   const workspacePath = path.resolve(pos[0] || process.cwd());
   const outDir = getFlag(args, "--out");
   const beforeId = getFlag(args, "--before");
   const afterId = getFlag(args, "--after");
+  const verifyUrl = getFlag(args, "--verify");
+  const shouldOpen = args.includes("--open");
   const shouldPublish = args.includes("--publish");
   const cloudUrl = getFlag(args, "--cloud-url");
 
@@ -293,17 +346,32 @@ async function cmdPrCard(args) {
   );
   if (!cmpRes.ok) throw new Error(cmpRes.error || "Comparison failed");
 
+  let verifyReport;
+  if (verifyUrl) {
+    const vRes = await callLocalService(
+      "verify_ui",
+      { workspacePath, url: verifyUrl, viewports: ["desktop", "mobile"] },
+      { timeoutMs: 60000 },
+    );
+    if (!vRes.ok) throw new Error(vRes.error || "UI verification failed");
+    verifyReport = vRes.result;
+  }
+
   const { writePrEvidenceCard, publishPrEvidenceCard } = await import(pathToFileURL(path.join(ROOT, "scripts", "pr-card.mjs")).href);
   const card = writePrEvidenceCard({
     workspacePath,
     beforeLabel: `#${beforeCp.seq}`,
     afterLabel: `#${afterCp.seq}`,
     comparison: cmpRes.result,
+    verifyReport,
     outDir,
   });
   let published = null;
   if (shouldPublish) {
     published = await publishPrEvidenceCard(card, { cloudUrl });
+  }
+  if (shouldOpen) {
+    openInBrowser(published ? published.url : card.htmlPath);
   }
   console.log(
     JSON.stringify(
@@ -312,6 +380,7 @@ async function cmdPrCard(args) {
         markdownPath: card.markdownPath,
         changeCount: card.changeCount,
         fileDiffCount: card.fileDiffCount,
+        ...(verifyReport ? { verified: verifyReport.passed, verifyScore: verifyReport.score } : {}),
         ...(published ? { liveUrl: published.url, markdownUrl: published.markdownUrl, expiresAt: published.expiresAt } : {}),
       },
       null,
@@ -328,7 +397,7 @@ if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
 
 try {
   if (cmd === "init") cmdInit(rest);
-  else if (cmd === "live") cmdLive(rest);
+  else if (cmd === "live") await cmdLive(rest);
   else if (cmd === "verify") await cmdVerify(rest);
   else if (cmd === "pr-card") await cmdPrCard(rest);
   else {

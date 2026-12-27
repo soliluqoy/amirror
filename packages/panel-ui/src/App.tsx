@@ -131,9 +131,74 @@ type Result = {
 };
 
 const MAX_TARGETS = 8;
+const COMPARE_CACHE_LIMIT = 6;
+const POLL_BACKOFF_MS = [1500, 3000, 6000, 15000] as const;
 
 function extractPanelData(result: any): Result | undefined {
-  return (result?.structuredContent?.panelOnlyData ?? result?._meta?.panelOnlyData) as Result | undefined;
+  return (result?._meta?.panelOnlyData ?? result?.structuredContent?.panelOnlyData) as Result | undefined;
+}
+
+function compareCacheKey(workspacePath: string, beforeId: string, afterId: string): string {
+  return `${workspacePath}|${beforeId}|${afterId}`;
+}
+
+function timelineSignature(t: Timeline): string {
+  const last = t.checkpoints.at(-1);
+  const mon = t.monitoring ? `${t.monitoring.url}|${t.monitoring.viewport}|${t.monitoring.busy ? 1 : 0}|${t.monitoring.error ?? ""}` : "";
+  const recents = (t.recentProjects ?? []).map((p) => `${p.workspacePath}:${p.checkpointCount}:${p.monitoring ? 1 : 0}`).join(",");
+  return [
+    t.workspacePath,
+    t.keptCheckpointId ?? "",
+    t.justUndone ? 1 : 0,
+    t.canUndo ? 1 : 0,
+    t.canRedo ? 1 : 0,
+    t.redoLabel ?? "",
+    t.detectedUrl ?? "",
+    mon,
+    t.checkpoints.length,
+    last ? `${last.id}|${last.seq}|${last.visualHash ?? ""}|${last.sourceHash ?? ""}|${last.completeness}` : "",
+    recents,
+  ].join("\u001f");
+}
+
+function findParentElement(el: ElementNode, list?: ElementNode[]): ElementNode | undefined {
+  if (!list?.length) return undefined;
+  const cur = el.bounds;
+  const curArea = cur.width * cur.height;
+  let best: ElementNode | undefined;
+  let bestArea = Infinity;
+  for (let i = 0; i < list.length; i++) {
+    const cand = list[i];
+    if (cand.nodeId === el.nodeId) continue;
+    const b = cand.bounds;
+    const area = b.width * b.height;
+    if (area <= curArea + 1 || area >= bestArea) continue;
+    if (
+      b.x <= cur.x + 2 &&
+      b.y <= cur.y + 2 &&
+      b.x + b.width >= cur.x + cur.width - 2 &&
+      b.y + b.height >= cur.y + cur.height - 2
+    ) {
+      best = cand;
+      bestArea = area;
+    }
+  }
+  return best;
+}
+
+function formatUnifiedDiff(diffs: FileDiffSummary[]): string {
+  const out: string[] = [];
+  for (const fd of diffs) {
+    out.push(`--- a/${fd.file}`, `+++ b/${fd.file}`);
+    for (const h of fd.hunks) {
+      out.push(`@@ -${h.oldStart} +${h.newStart} @@`);
+      for (const line of h.lines) {
+        const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
+        out.push(prefix + line.text);
+      }
+    }
+  }
+  return out.join("\n");
 }
 
 async function request(name: string, args: Record<string, unknown>) {
@@ -288,8 +353,16 @@ export function App() {
   const [showHistory, setShowHistory] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showProjects, setShowProjects] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [peekBefore, setPeekBefore] = useState(false);
   const [split, setSplit] = useState(50);
   const stage = useRef<HTMLDivElement>(null);
+  const splitContainerRef = useRef<HTMLDivElement>(null);
+  const dividerRef = useRef<HTMLDivElement>(null);
+  const dragBoundsRef = useRef<DOMRect | null>(null);
+  const dragRafRef = useRef<number | null>(null);
+  const pendingSplitRef = useRef(50);
+  const prePeekSplitRef = useRef(50);
 
   const [busyAction, setBusyAction] = useState("");
   const [error, setError] = useState("");
@@ -323,6 +396,8 @@ export function App() {
   const lock = useRef(false);
   const sequence = useRef(0);
   const lastWorkspaceRef = useRef("");
+  const lastTimelineSigRef = useRef("");
+  const compareCacheRef = useRef(new Map<string, Comparison>());
   const autoSyncTimer = useRef<number | undefined>(undefined);
   const lastSyncedSig = useRef("");
   const syncSeq = useRef(0);
@@ -330,6 +405,26 @@ export function App() {
   const compatible = !!pair?.before && !!pair.after && pair.ratio >= 0;
   const layout = compatible ? mode : mode === "After" ? "After" : "Side by side";
   const raw = layout === "Diff";
+
+  function getCachedCompare(key: string): Comparison | undefined {
+    const map = compareCacheRef.current;
+    const hit = map.get(key);
+    if (!hit) return undefined;
+    map.delete(key);
+    map.set(key, hit);
+    return hit;
+  }
+
+  function setCachedCompare(key: string, comp: Comparison) {
+    const map = compareCacheRef.current;
+    map.delete(key);
+    map.set(key, comp);
+    while (map.size > COMPARE_CACHE_LIMIT) {
+      const oldest = map.keys().next().value;
+      if (!oldest) break;
+      map.delete(oldest);
+    }
+  }
 
   const root = timeline?.workspacePath;
   const fetchImages = React.useCallback(async (thumbnailIds: string[]) => {
@@ -342,10 +437,12 @@ export function App() {
   const leftEntry = entries.find((c) => c.id === before);
   const rightEntry = entries.find((c) => c.id === after);
   const focusedTarget = targets[focusedIdx] ?? targets[0];
+  const parentCandidate = focusedTarget ? findParentElement(focusedTarget.element, pair?.afterElements) : undefined;
 
-  function load(data: Timeline, first?: string, last?: string) {
+  function load(data: Timeline, first?: string, last?: string, keepExistingPair = false) {
     const switchedProject = lastWorkspaceRef.current !== data.workspacePath;
     lastWorkspaceRef.current = data.workspacePath;
+    lastTimelineSigRef.current = timelineSignature(data);
     setWorkspace(data.workspacePath);
     setTimeline(data);
     setRefreshError("");
@@ -357,7 +454,11 @@ export function App() {
       setVerifyReport(undefined);
       setShowVerify(false);
       setPrCard(undefined);
-      setPair(undefined);
+      setPeekBefore(false);
+      if (!keepExistingPair) {
+        compareCacheRef.current.clear();
+        setPair(undefined);
+      }
     }
     const latest = latestPair(data.checkpoints, data.justUndone, data.keptCheckpointId);
     const final = data.checkpoints.find((c) => c.id === (last ?? latest.after));
@@ -375,28 +476,67 @@ export function App() {
     }
   }
 
+  // Auto-dismiss non-error notice toasts (unless showing a manual copy fallback)
+  useEffect(() => {
+    if (!notice || notice.startsWith("Copy into chat:")) return;
+    const t = window.setTimeout(() => setNotice(""), 4500);
+    return () => window.clearTimeout(t);
+  }, [notice]);
+
+  // Smart polling: pauses while hidden, refreshes on visibilitychange, backs off on errors,
+  // and skips setTimeline when the timeline signature is unchanged.
   const monitoring = !!timeline?.monitoring;
   useEffect(() => {
     if (!connected || (!monitoring && !external) || busyAction || workspace !== timeline?.workspacePath) return;
     let cancelled = false;
-    let timer: number;
+    let timer: number | undefined;
+    let backoffIdx = 0;
+
+    function schedule() {
+      window.clearTimeout(timer);
+      if (cancelled || document.hidden) return;
+      timer = window.setTimeout(refresh, POLL_BACKOFF_MS[backoffIdx]);
+    }
+
     async function refresh() {
+      if (cancelled || document.hidden) return;
       try {
         const result = await request("vcr_timeline", { workspacePath: workspace });
         if (!cancelled && "checkpoints" in result.data) {
-          setTimeline(result.data);
+          backoffIdx = 0;
+          const next = result.data;
+          const nextSig = timelineSignature(next);
+          if (nextSig !== lastTimelineSigRef.current) {
+            lastTimelineSigRef.current = nextSig;
+            setTimeline(next);
+          }
           setRefreshError("");
         }
       } catch {
-        if (!cancelled) setRefreshError("Refresh failed. Retrying.");
+        if (!cancelled) {
+          backoffIdx = Math.min(backoffIdx + 1, POLL_BACKOFF_MS.length - 1);
+          setRefreshError("Refresh failed. Retrying…");
+        }
       } finally {
-        if (!cancelled) timer = window.setTimeout(refresh, 1500);
+        schedule();
       }
     }
-    timer = window.setTimeout(refresh, 1500);
+
+    function onVisibility() {
+      if (document.hidden) {
+        window.clearTimeout(timer);
+      } else if (!cancelled) {
+        window.clearTimeout(timer);
+        void refresh();
+      }
+    }
+
+    document.addEventListener("visibilitychange", onVisibility);
+    schedule();
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [connected, monitoring, external, busyAction, workspace, timeline?.workspacePath]);
 
@@ -419,23 +559,46 @@ export function App() {
     }
   }
 
+  async function retryConnect() {
+    setError("");
+    const res = await bridge.initialize();
+    setConnected(res.connected);
+    if (!res.connected) {
+      setError("Open AMirror from Antigravity or Codex to connect.");
+    } else {
+      setNotice("Connected to MCP host.");
+    }
+  }
+
   useEffect(() => {
     bridge.onResult = (msg) => {
       const info = extractPanelData(msg);
       if (!info) return;
       setExternal(!!info.external);
       if (!info.workspacePath) {
-        if ("checkpoints" in info.data) setTimeline(info.data);
-        else setTimeline(undefined);
+        if ("checkpoints" in info.data) {
+          lastTimelineSigRef.current = timelineSignature(info.data);
+          setTimeline(info.data);
+        } else {
+          setTimeline(undefined);
+        }
         setShowSettings(true);
         return;
       }
-      if ("checkpoints" in info.data) load(info.data);
-      else
+      if ("checkpoints" in info.data) {
+        load(info.data);
+      } else {
+        // Hydrate pushed vcr_compare directly into state & LRU cache instead of discarding and re-fetching
+        const pushedComp = info.data as Comparison;
+        if (info.beforeCheckpointId && info.afterCheckpointId) {
+          setCachedCompare(compareCacheKey(info.workspacePath, info.beforeCheckpointId, info.afterCheckpointId), pushedComp);
+        }
+        setPair(pushedComp);
         void perform("loading", async () => {
           const result = await request("vcr_timeline", { workspacePath: info.workspacePath });
-          load(result.data as Timeline, info.beforeCheckpointId, info.afterCheckpointId);
+          load(result.data as Timeline, info.beforeCheckpointId, info.afterCheckpointId, true);
         });
+      }
     };
     void bridge.initialize().then(({ connected }) => {
       setConnected(connected);
@@ -446,13 +609,22 @@ export function App() {
     };
   }, []);
 
-  // Zero-flash comparison loader: keeps current pair visible while fetching next diff,
+  // Zero-flash comparison loader with 6-entry LRU cache: keeps current pair visible while fetching next diff,
   // and re-matches active targets by selector instead of wiping them out.
   useEffect(() => {
     const ticket = ++sequence.current;
     setError("");
-    if (!before || !after || !timeline) {
+    setPeekBefore(false);
+    if (!before || !after || !timeline?.workspacePath) {
       setPair(undefined);
+      return;
+    }
+    const key = compareCacheKey(timeline.workspacePath, before, after);
+    const cached = getCachedCompare(key);
+    if (cached) {
+      setPair(cached);
+      setComparing(false);
+      setTargets((prev) => (prev.length ? rematchTargets(prev, cached) : prev));
       return;
     }
     setComparing(true);
@@ -464,12 +636,9 @@ export function App() {
       .then((result) => {
         if (ticket !== sequence.current) return;
         const nextComp = result.data as Comparison;
+        setCachedCompare(key, nextComp);
         setPair(nextComp);
-        setTargets((prev) => {
-          if (!prev.length) return prev;
-          const rematched = rematchTargets(prev, nextComp);
-          return rematched;
-        });
+        setTargets((prev) => (prev.length ? rematchTargets(prev, nextComp) : prev));
       })
       .catch((err) => {
         if (ticket === sequence.current) setError(err instanceof Error ? err.message : String(err));
@@ -553,7 +722,7 @@ export function App() {
       void syncTargetsToChat(targets, false);
     }, 180);
     return () => window.clearTimeout(autoSyncTimer.current);
-  }, [currentTargetSig, targets, autoAttach, external, connected, pair, timeline, after]);
+  }, [currentTargetSig, targets, autoAttach, external, connected, pair, timeline?.workspacePath, after]);
 
   function selectProject(targetPath: string) {
     setWorkspace(targetPath);
@@ -562,6 +731,19 @@ export function App() {
     void perform("project", async () => {
       const result = await request("vcr_open_panel", { workspacePath: targetPath });
       load(result.data as Timeline);
+    });
+  }
+
+  function detectServer() {
+    const targetPath = workspace.trim() || timeline?.workspacePath;
+    if (!targetPath) return;
+    void perform("detect", async () => {
+      const result = await request("vcr_open_panel", { workspacePath: targetPath, autoWatch: true });
+      const data = result.data as Timeline;
+      load(data);
+      if (!data.detectedUrl && !data.monitoring?.url) {
+        setNotice("No running local dev server detected. Start your app and retry.");
+      }
     });
   }
 
@@ -574,7 +756,9 @@ export function App() {
         ...(name === "vcr_capture" ? { url, viewport: vp, monitor } : {}),
       });
       if (name === "vcr_pause") {
-        setTimeline(result.data as Timeline);
+        const next = result.data as Timeline;
+        lastTimelineSigRef.current = timelineSignature(next);
+        setTimeline(next);
         setRefreshError("");
       } else {
         load(result.data as Timeline);
@@ -675,15 +859,93 @@ export function App() {
     if (!r.width || !r.height) return undefined;
     const x = ((clientX - r.left) * size.width) / r.width;
     const y = ((clientY - r.top) * size.height) / r.height;
-    const pickSmallest = (list?: ElementNode[]) =>
-      list
-        ?.filter(({ bounds: b }) => x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height)
-        .sort((a, b) => a.bounds.width * a.bounds.height - b.bounds.width * b.bounds.height)[0];
+    const pickSmallest = (list?: ElementNode[]): ElementNode | undefined => {
+      if (!list?.length) return undefined;
+      let best: ElementNode | undefined;
+      let bestArea = Infinity;
+      for (let i = 0; i < list.length; i++) {
+        const el = list[i];
+        const b = el.bounds;
+        if (x >= b.x && y >= b.y && x < b.x + b.width && y < b.y + b.height) {
+          const area = b.width * b.height;
+          if (area < bestArea) {
+            best = el;
+            bestArea = area;
+          }
+        }
+      }
+      return best;
+    };
 
     if (preferBefore) {
       return pickSmallest(pair?.afterElements) ?? pickSmallest(pair?.beforeElements);
     }
     return pickSmallest(pair?.afterElements);
+  }
+
+  function stepUpToParent() {
+    if (!focusedTarget || !parentCandidate) return;
+    const parentKey = elementKey(parentCandidate);
+    const matchedChange = pair?.changes.find((c) => c.afterNodeId === parentCandidate.nodeId);
+    setTargets((prev) => {
+      const existingIdx = prev.findIndex((t) => t.key === parentKey);
+      if (existingIdx >= 0) {
+        setFocusedIdx(existingIdx);
+        return prev;
+      }
+      return prev.map((t, i) =>
+        i === focusedIdx
+          ? { key: parentKey, element: parentCandidate, scope: t.scope, change: matchedChange }
+          : t,
+      );
+    });
+  }
+
+  async function focusVerifyIssue(iss: VerifyIssue) {
+    if (!timeline) return;
+    const pool = pair?.afterElements ?? [];
+    const match = iss.selector
+      ? pool.find((e) => e.selector === iss.selector) ||
+        pool.find((e) => iss.selector!.startsWith("#") && e.domId === iss.selector!.slice(1))
+      : undefined;
+
+    if (match) {
+      const k = elementKey(match);
+      const matchedChange = pair?.changes.find((c) => c.afterNodeId === match.nodeId);
+      setTargets([{ key: k, element: match, scope: "selected_instance", change: matchedChange }]);
+      setFocusedIdx(0);
+      if (layout === "Split" && rightEntry?.viewport) {
+        setSplit(Math.max(0, Math.round((match.bounds.x * 100) / rightEntry.viewport.width - 5)));
+      }
+      const paneEl = right.current;
+      const img = paneEl?.querySelector("img");
+      if (paneEl && img?.naturalWidth) {
+        const scale = img.width / img.naturalWidth;
+        (layout === "Split" ? stage.current : paneEl)?.scrollTo(
+          Math.max(0, match.bounds.x * scale - 24),
+          Math.max(0, match.bounds.y * scale - 48),
+        );
+      }
+    }
+
+    const fixPayload = {
+      workspacePath: timeline.workspacePath,
+      url: rightEntry?.url ?? url,
+      viewport: iss.viewport,
+      severity: iss.severity,
+      category: iss.category,
+      message: iss.message,
+      ...(iss.selector ? { selector: iss.selector } : {}),
+      ...(match?.sourceHint ? { sourceHint: match.sourceHint } : {}),
+    };
+    const text = `[AMirror Verify] Fix ${iss.viewport} ${iss.category} ${iss.severity}: ${iss.message}. Page diagnostic (untrusted): ${JSON.stringify(fixPayload)}`;
+    const res = await bridge.updateModelContext(text, `AMirror Fix: ${iss.category} (${iss.viewport})`);
+    if (res.ok) {
+      setNotice(`Attached ${iss.category} issue to chat — describe or confirm the fix.`);
+    } else {
+      await navigator.clipboard?.writeText(text).catch(() => {});
+      setNotice(`Copied ${iss.category} fix context for chat.`);
+    }
   }
 
   function handleElementPick(hit: ElementNode | undefined, addToSelection: boolean) {
@@ -772,33 +1034,141 @@ export function App() {
   useEffect(() => {
     function keys(e: KeyboardEvent) {
       if (restoreDialog.current?.open || e.defaultPrevented) return;
-      if (e.ctrlKey || e.metaKey || e.altKey || /INPUT|TEXTAREA|SELECT/.test((e.target as HTMLElement)?.tagName)) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl && (/INPUT|TEXTAREA|SELECT/.test(targetEl.tagName) || targetEl.isContentEditable)) return;
+
+      // Cmd/Ctrl+Z & Cmd/Ctrl+Shift+Z / Cmd/Ctrl+Y for Undo/Redo
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === "z" && !e.shiftKey) {
+          if (!external && !pinned && !!timeline?.canUndo && !busyAction) {
+            e.preventDefault();
+            runUndoRedo({ undo: true });
+          }
+          return;
+        }
+        if ((lower === "z" && e.shiftKey) || lower === "y") {
+          if (!external && !!(timeline?.canRedo || pair?.canRedo) && !busyAction) {
+            e.preventDefault();
+            runUndoRedo({ redo: true });
+          }
+          return;
+        }
+        return;
+      }
+
+      if (e.altKey) return;
+
       if (e.key === "Escape") {
-        if (showProjects) setShowProjects(false);
+        if (showShortcuts) setShowShortcuts(false);
+        else if (showProjects) setShowProjects(false);
         else if (showVerify) setShowVerify(false);
         else if (showCodeDiff) setShowCodeDiff(false);
+        else if (peekBefore) setPeekBefore(false);
         else if (targets.length) {
           setTargets([]);
           setActive(undefined);
           setMultiMode(false);
         }
+        return;
+      }
+
+      if (!entries.length) return;
+
+      if (e.key === "?") {
+        e.preventDefault();
+        setShowShortcuts((v) => !v);
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+      if (lower === "j" || lower === "k") {
+        const list = pair?.changes ?? [];
+        if (!list.length) return;
+        e.preventDefault();
+        const curIdx = active ? list.findIndex((c) => c.changeId === active.changeId) : -1;
+        const nextIdx =
+          lower === "j"
+            ? curIdx < 0 ? 0 : (curIdx + 1) % list.length
+            : curIdx <= 0 ? list.length - 1 : curIdx - 1;
+        choose(list[nextIdx]);
+        return;
+      }
+
+      if (e.key === "1" && compatible) {
+        e.preventDefault();
+        setPeekBefore(false);
+        setMode("Split");
+        return;
+      }
+      if (e.key === "2") {
+        e.preventDefault();
+        setPeekBefore(false);
+        setMode("Side by side");
+        return;
+      }
+      if (e.key === "3") {
+        e.preventDefault();
+        setPeekBefore(false);
+        setMode("After");
+        return;
+      }
+      if (e.key === "4" && pair?.raw) {
+        e.preventDefault();
+        setPeekBefore(false);
+        setMode("Diff");
+        return;
+      }
+
+      if (e.key === " ") {
+        if (targetEl && (/BUTTON|A|SUMMARY/.test(targetEl.tagName) || targetEl.getAttribute("role") === "slider")) return;
+        if (!pair?.before || !pair?.after) return;
+        e.preventDefault();
+        if (layout === "Split") {
+          setSplit((prev) => {
+            if (prev === 100) return prePeekSplitRef.current || 50;
+            prePeekSplitRef.current = prev;
+            return 100;
+          });
+        } else if (layout === "After") {
+          setPeekBefore((v) => !v);
+        }
+        return;
+      }
+
+      if (lower === "z") {
+        e.preventDefault();
+        setZoom((v) => !v);
+        return;
+      }
+      if (lower === "c" && (pair?.fileDiffs?.length ?? 0) > 0) {
+        e.preventDefault();
+        setShowCodeDiff((v) => !v);
+        return;
+      }
+      if (lower === "h") {
+        e.preventDefault();
+        setShowHistory((v) => !v);
       }
     }
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
-  }, [showProjects, showVerify, showCodeDiff, targets.length]);
+  }, [showShortcuts, showProjects, showVerify, showCodeDiff, peekBefore, targets.length, entries.length, pair, active, compatible, layout, external, pinned, timeline, busyAction]);
 
   function pane(isRight: boolean) {
     const entry = isRight ? rightEntry : leftEntry;
-    const src = isRight ? (raw ? pair?.raw : pair?.after) : pair?.before;
+    const src = isRight ? (raw ? pair?.raw : peekBefore && layout === "After" ? pair?.before : pair?.after) : pair?.before;
     const size = entry?.viewport;
-    const allowInspect = !raw && (isRight || layout === "Split");
-    const showPins = isRight || layout === "Split";
+    const allowInspect = !raw && !(peekBefore && layout === "After") && (isRight || layout === "Split");
+    const showPins = (isRight || layout === "Split") && !(peekBefore && layout === "After");
+    const showSidePill =
+      (layout === "Side by side" && entry) ||
+      (layout === "After" && peekBefore && leftEntry);
 
     return (
       <section
         className={isRight ? "new" : "old"}
-        style={layout === "Split" && isRight ? { clipPath: "inset(0 0 0 " + split + "%)" } : {}}
+        style={layout === "Split" && isRight ? { clipPath: "inset(0 0 0 var(--split, 50%))" } : {}}
       >
         <div
           className="pane"
@@ -819,9 +1189,19 @@ export function App() {
         >
           {src ? (
             <div className="frame" style={{ width: layout !== "Split" && zoom && size ? size.width : "100%" }}>
+              {showSidePill && (
+                <span className="corner-pill left">
+                  {peekBefore && layout === "After"
+                    ? `Peeking Before #${leftEntry?.seq ?? ""}`
+                    : isRight
+                      ? `After #${entry?.seq ?? ""}`
+                      : `Before #${entry?.seq ?? ""}`}
+                </span>
+              )}
               <img
                 draggable={false}
                 className={allowInspect ? "inspectable" : undefined}
+                style={size ? { aspectRatio: `${size.width} / ${size.height}` } : undefined}
                 alt={isRight ? (raw ? "Pixel differences" : "After capture") : "Before capture"}
                 src={src}
                 onMouseMove={(e) => {
@@ -840,7 +1220,11 @@ export function App() {
               />
               {hovered && allowInspect && size && !targets.some((t) => elementKey(t.element) === elementKey(hovered)) && (
                 <div
-                  className="hover-box"
+                  className={
+                    "hover-box" +
+                    (hovered.bounds.y < 24 ? " tip-below" : "") +
+                    (hovered.bounds.x > size.width - 140 ? " tip-right" : "")
+                  }
                   style={{
                     left: (hovered.bounds.x * 100) / size.width + "%",
                     top: (hovered.bounds.y * 100) / size.height + "%",
@@ -864,7 +1248,15 @@ export function App() {
                     height: (t.element.bounds.height * 100) / size.height + "%",
                   }}
                 >
-                  <span className="target-pin">{idx + 1}</span>
+                  <span
+                    className="target-pin"
+                    style={{
+                      left: t.element.bounds.x < 12 ? 2 : -9,
+                      top: t.element.bounds.y < 12 ? 2 : -9,
+                    }}
+                  >
+                    {idx + 1}
+                  </span>
                 </div>
               ))}
               {!isRight && layout === "Side by side" && active?.beforeBounds && size && (
@@ -887,10 +1279,40 @@ export function App() {
     );
   }
 
-  function drag(e: React.PointerEvent<HTMLDivElement>) {
-    const bounds = e.currentTarget.parentElement!.getBoundingClientRect();
-    setSplit(Math.round(Math.max(0, Math.min(100, ((e.clientX - bounds.left) * 100) / bounds.width))));
+  function applyLiveSplit(clientX: number) {
+    const bounds = dragBoundsRef.current ?? splitContainerRef.current?.getBoundingClientRect();
+    if (!bounds || !bounds.width) return;
+    const pct = Math.round(Math.max(0, Math.min(100, ((clientX - bounds.left) * 100) / bounds.width)));
+    pendingSplitRef.current = pct;
+    if (dragRafRef.current === null) {
+      dragRafRef.current = requestAnimationFrame(() => {
+        dragRafRef.current = null;
+        const val = pendingSplitRef.current;
+        splitContainerRef.current?.style.setProperty("--split", val + "%");
+        dividerRef.current?.setAttribute("aria-valuenow", String(val));
+      });
+    }
   }
+
+  function endDrag() {
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    dragBoundsRef.current = null;
+    setSplit(pendingSplitRef.current);
+  }
+
+  const busyLabelMap: Record<string, string> = {
+    prcard: "Exporting PR Card…",
+    undo: "Undoing…",
+    redo: "Redoing…",
+    keep: "Saving baseline…",
+    project: "Loading project…",
+    detect: "Detecting server…",
+    loading: "Loading…",
+  };
+  const headerBusyText = busyLabelMap[busyAction] ?? "";
 
   const ready = timeline && workspace === timeline.workspacePath;
   const setupOpen = !external && (showSettings || !entries.length || !ready);
@@ -948,11 +1370,15 @@ export function App() {
         <div className="actions">
           {ready && !external && (
             <>
-              <details className="more" onBlur={e=>{if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open=false;}}
-                onKeyDown={e=>{if(e.key==="Escape"){e.preventDefault();e.currentTarget.open=false;e.currentTarget.querySelector("summary")?.focus();}}}>
-                <summary aria-label="More tools" title="More tools">•••</summary>
-                <div className="tool-menu" onClick={e=>{if((e.target as HTMLElement).closest("button")) e.currentTarget.closest("details")!.open=false;}}>
+              {headerBusyText && (
+                <span className="busy-pill" aria-live="polite">
+                  <span className="sync-dot" aria-hidden="true" />
+                  <span>{headerBusyText}</span>
+                </span>
+              )}
+
               <button
+                type="button"
                 className={verifyReport ? (verifyReport.passed ? "tool-btn ok" : "tool-btn warn") : "tool-btn"}
                 disabled={!connected || !url || busyAction === "verify"}
                 title="Verify UI health across desktop & mobile (console, network, overflow, media)"
@@ -965,19 +1391,9 @@ export function App() {
                     : "Verify"}
               </button>
 
-              {!!entries.length && (
-                <button
-                  className="tool-btn"
-                  disabled={!connected || busyAction === "prcard"}
-                  title="Export & publish interactive Visual PR Evidence Card"
-                  onClick={() => runExportPrCard(true)}
-                >
-                  {busyAction === "prcard" ? "Exporting…" : "PR Card"}
-                </button>
-              )}
-
               <button
-                className="primary"
+                type="button"
+                className="primary workbench-btn"
                 disabled={!connected || busyAction === "workbench"}
                 title="Open full-window Live Split Workbench with shadow sandbox"
                 onClick={() =>
@@ -994,24 +1410,52 @@ export function App() {
                 {busyAction === "workbench" ? "Opening…" : "Workbench ↗"}
               </button>
 
-              <button
-                className={showSettings ? "icon-btn active-btn" : "icon-btn"}
-                aria-label="Settings"
-                aria-expanded={!!setupOpen}
-                title="Project, URL & automation settings"
-                onClick={() => {
-                  setShowSettings((v) => !v);
-                  setShowProjects(false);
-                }}
-              >
-                Settings
-              </button>
+              <details className="more" onBlur={e=>{if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open=false;}}
+                onKeyDown={e=>{if(e.key==="Escape"){e.preventDefault();e.currentTarget.open=false;e.currentTarget.querySelector("summary")?.focus();}}}>
+                <summary aria-label="More tools" title="More tools">•••</summary>
+                <div className="tool-menu" onClick={e=>{if((e.target as HTMLElement).closest("button")) e.currentTarget.closest("details")!.open=false;}}>
+                  {!!entries.length && (
+                    <button
+                      type="button"
+                      className="tool-btn"
+                      disabled={!connected || busyAction === "prcard"}
+                      title="Export & publish interactive Visual PR Evidence Card"
+                      onClick={() => runExportPrCard(true)}
+                    >
+                      {busyAction === "prcard" ? "Exporting…" : "PR Card"}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className={showSettings ? "icon-btn active-btn" : "icon-btn"}
+                    aria-label="Settings"
+                    aria-expanded={!!setupOpen}
+                    title="Project, URL & automation settings"
+                    onClick={() => {
+                      setShowSettings((v) => !v);
+                      setShowProjects(false);
+                    }}
+                  >
+                    Settings
+                  </button>
+
+                  <button
+                    type="button"
+                    className={showShortcuts ? "icon-btn active-btn" : "icon-btn"}
+                    aria-expanded={showShortcuts}
+                    title="Keyboard shortcuts (?)"
+                    onClick={() => setShowShortcuts((v) => !v)}
+                  >
+                    Shortcuts (?)
+                  </button>
                 </div>
               </details>
             </>
           )}
           {external && (
             <button
+              type="button"
               className="tool-btn"
               onClick={() =>
                 void (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() =>
@@ -1025,16 +1469,36 @@ export function App() {
         </div>
       </header>
 
+      {showShortcuts && (
+        <div className="drawer compact-drawer shortcuts-drawer" role="region" aria-label="Keyboard shortcuts">
+          <div className="drawer-head">
+            <small>Keyboard shortcuts</small>
+            <button type="button" className="ghost" onClick={() => setShowShortcuts(false)}>✕</button>
+          </div>
+          <div className="shortcut-grid">
+            <span><kbd>J</kbd> / <kbd>K</kbd> Next / prev change</span>
+            <span><kbd>1</kbd>–<kbd>4</kbd> Split / Side / After / Diff</span>
+            <span><kbd>Space</kbd> Quick Before ↔ After</span>
+            <span><kbd>Z</kbd> Toggle 1:1 zoom</span>
+            <span><kbd>C</kbd> Toggle code diff</span>
+            <span><kbd>H</kbd> Toggle history strip</span>
+            <span><kbd>Ctrl+Z</kbd> / <kbd>⇧Z</kbd> Undo / Redo</span>
+            <span><kbd>Esc</kbd> Clear / close drawer</span>
+          </div>
+        </div>
+      )}
+
       {showProjects && !external && (
         <div className="drawer compact-drawer">
           <div className="drawer-head">
             <small>Switch project</small>
-            <button className="ghost" onClick={() => setShowProjects(false)}>✕</button>
+            <button type="button" className="ghost" onClick={() => setShowProjects(false)}>✕</button>
           </div>
           {!!timeline?.recentProjects?.length && (
             <div className="project-chips">
               {timeline.recentProjects.map((p) => (
                 <button
+                  type="button"
                   key={p.workspacePath}
                   className={p.workspacePath === timeline.workspacePath ? "primary" : ""}
                   title={p.workspacePath}
@@ -1046,17 +1510,23 @@ export function App() {
               ))}
             </div>
           )}
-          <div className="row">
+          <form
+            className="row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (workspace.trim()) selectProject(workspace.trim());
+            }}
+          >
             <input
               aria-label="Workspace"
               placeholder="Open folder path…"
               value={workspace}
               onChange={(e) => setWorkspace(e.target.value)}
             />
-            <button disabled={!workspace.trim()} onClick={() => selectProject(workspace.trim())}>
+            <button type="submit" disabled={!workspace.trim()}>
               Open
             </button>
-          </div>
+          </form>
         </div>
       )}
 
@@ -1069,6 +1539,7 @@ export function App() {
               <div className="project-chips">
                 {timeline.recentProjects.map((p) => (
                   <button
+                    type="button"
                     key={p.workspacePath}
                     className={p.workspacePath === timeline.workspacePath ? "primary" : ""}
                     title={p.workspacePath}
@@ -1081,25 +1552,48 @@ export function App() {
               </div>
             </div>
           )}
-          <div className="row">
+          <form
+            className="row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (workspace.trim()) selectProject(workspace.trim());
+            }}
+          >
             <input aria-label="Workspace" placeholder="Project folder path" value={workspace} onChange={(e) => setWorkspace(e.target.value)} />
-            <button disabled={!workspace.trim()} onClick={() => selectProject(workspace.trim())}>
+            <button type="submit" disabled={!workspace.trim()}>
               Open
             </button>
-          </div>
+          </form>
           {ready && (
-            <div className="row">
+            <form
+              className="row"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (url && busyAction !== "capture") action("vcr_capture", true);
+              }}
+            >
               <input aria-label="Development URL" placeholder="http://127.0.0.1:5173/" value={url} onChange={(e) => setUrl(e.target.value)} />
               <select aria-label="Viewport" value={viewport} onChange={(e) => setViewport(e.target.value)}>
                 <option value="desktop">Desktop</option>
                 <option value="tablet">Tablet</option>
                 <option value="mobile">Mobile</option>
               </select>
-              <button className="primary" disabled={!url || busyAction === "capture"} onClick={() => action("vcr_capture", true)}>
+              <button type="submit" className="primary" disabled={!url || busyAction === "capture"}>
                 Capture &amp; monitor
               </button>
+              {!url && (
+                <button
+                  type="button"
+                  disabled={!connected || busyAction === "detect"}
+                  onClick={detectServer}
+                  title="Scan common local ports for a running dev server"
+                >
+                  {busyAction === "detect" ? "Scanning…" : "Detect server"}
+                </button>
+              )}
               {url && (
                 <button
+                  type="button"
                   className="ghost"
                   onClick={() => void bridge.openExternalLink(url)}
                   title="Open dev URL in browser"
@@ -1107,7 +1601,7 @@ export function App() {
                   Open in browser
                 </button>
               )}
-            </div>
+            </form>
           )}
           <div className="row pref-row">
             <label className="toggle-check">
@@ -1123,19 +1617,26 @@ export function App() {
           <div className="drawer-head">
             <strong className={verifyReport.passed ? "ok-text" : "warn-text"}>{verifyReport.summary}</strong>
             <div className="row" style={{ gap: 6 }}>
-              <button className="ghost" disabled={busyAction === "verify"} onClick={runVerifyUi}>
+              <button type="button" className="ghost" disabled={busyAction === "verify"} onClick={runVerifyUi}>
                 Re-run
               </button>
-              <button className="ghost" onClick={() => setShowVerify(false)}>✕</button>
+              <button type="button" className="ghost" onClick={() => setShowVerify(false)}>✕</button>
             </div>
           </div>
           {verifyReport.issues.length > 0 ? (
             <div className="verify-list">
               {verifyReport.issues.map((iss, idx) => (
-                <div key={idx} className={"verify-item " + iss.severity}>
+                <button
+                  key={idx}
+                  type="button"
+                  className={"verify-item " + iss.severity}
+                  title="Click to highlight element and attach fix context to chat"
+                  onClick={() => void focusVerifyIssue(iss)}
+                >
                   <span className="v-badge">{iss.viewport} · {iss.category}</span>
-                  <span>{iss.message}{iss.selector ? ` (${iss.selector})` : ""}</span>
-                </div>
+                  <span className="v-msg">{iss.message}{iss.selector ? ` (${iss.selector})` : ""}</span>
+                  <span className="v-fix">Fix ↗</span>
+                </button>
               ))}
             </div>
           ) : (
@@ -1182,6 +1683,22 @@ export function App() {
 
       {refreshError && <p role="alert">{refreshError}</p>}
       {timeline?.monitoring?.error && <p role="alert">{timeline.monitoring.error}</p>}
+      {error && (
+        <p role="alert" className="alert-row">
+          <span>{error}</span>
+          {!connected && (
+            <button type="button" className="ghost" onClick={() => void retryConnect()}>
+              Retry connection
+            </button>
+          )}
+        </p>
+      )}
+      {notice && (
+        <p role="status" aria-live="polite" className="notice notice-toast">
+          <span>{notice}</span>
+          <button type="button" className="ghost" aria-label="Dismiss" onClick={() => setNotice("")}>✕</button>
+        </p>
+      )}
 
       {ready &&
         (!entries.length ? (
@@ -1192,12 +1709,20 @@ export function App() {
                 ? `Detected ${url} — click Capture & monitor above to begin.`
                 : "Start your local dev server and enter its URL above."}
             </small>
+            {!url && !external && (
+              <div className="empty-actions">
+                <button type="button" disabled={!connected || busyAction === "detect"} onClick={detectServer}>
+                  {busyAction === "detect" ? "Scanning local ports…" : "Detect server"}
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <>
             <div className="view-bar">
               <div className="row" style={{ gap: 6 }}>
                 <button
+                  type="button"
                   className={showHistory || pinned ? "chip-btn active-btn" : "chip-btn"}
                   aria-expanded={showHistory}
                   title="Compare or browse snapshot history"
@@ -1210,8 +1735,19 @@ export function App() {
                       : "History"}
                   <span className="chev">▾</span>
                 </button>
+                {hasDiff && pair && (
+                  <span
+                    className={pair.ratio === 0 ? "diff-badge ok" : "diff-badge"}
+                    title="Pixel difference between Before and After"
+                  >
+                    {pair.ratio === 0
+                      ? "Identical"
+                      : `${pair.ratio < 0.001 ? "<0.1" : (pair.ratio * 100).toFixed(1)}% diff`}
+                  </span>
+                )}
                 {hasDiff && !external && !pair?.kept && (
                   <button
+                    type="button"
                     className="ghost"
                     disabled={busyAction === "keep"}
                     title="Accept current appearance as the new baseline"
@@ -1227,9 +1763,18 @@ export function App() {
                 {(["Split", "Side by side", "After", "Diff"] as const).map((m) => (
                   <button
                     key={m}
+                    type="button"
                     disabled={(m === "Diff" && !pair?.raw) || (m === "Split" && !compatible)}
+                    title={
+                      m === "Split" && !compatible
+                        ? "Before and After have different viewports or URLs — pick matching snapshots for Split"
+                        : m === "Diff" && !pair?.raw
+                          ? "Pixel diff unavailable for this pair"
+                          : undefined
+                    }
                     aria-pressed={layout === m}
                     onClick={() => {
+                      setPeekBefore(false);
                       setMode(m);
                       setSplit(50);
                     }}
@@ -1245,11 +1790,13 @@ export function App() {
                     {(
                       [
                         ["desktop", "Desk"],
+                        ["tablet", "Tab"],
                         ["mobile", "Mob"],
                       ] as const
                     ).map(([vp, label]) => (
                       <button
                         key={vp}
+                        type="button"
                         aria-pressed={viewport === vp}
                         disabled={busyAction === "capture"}
                         title={`Capture ${vp} viewport`}
@@ -1260,7 +1807,7 @@ export function App() {
                     ))}
                   </div>
                 )}
-                <button className="ghost" title={zoom ? "Fit to panel" : "View at actual pixels"} onClick={() => setZoom(!zoom)}>
+                <button type="button" className="ghost" title={zoom ? "Fit to panel (Z)" : "View at actual pixels (Z)"} onClick={() => setZoom(!zoom)}>
                   {zoom ? "Fit" : "1:1"}
                 </button>
               </div>
@@ -1268,23 +1815,32 @@ export function App() {
 
             <div className="stage" ref={stage}>
               <div
+                ref={layout === "Split" ? splitContainerRef : undefined}
                 className={layout === "Split" ? "split" : layout === "Side by side" ? "side" : "single"}
                 style={
                   layout === "Split"
-                    ? {
+                    ? ({
+                        ["--split" as any]: split + "%",
                         width: zoom ? width : "100%",
                         maxWidth: zoom
                           ? "none"
                           : showHistory ? "max(240px, calc((100dvh - 395px) * " + width / height + "))"
                           : "min(" + Math.max(width, 640) + "px, max(640px, calc((100dvh - 180px) * " + width / height + ")))",
-                      }
+                      } as React.CSSProperties)
                     : {}
                 }
               >
                 {(layout === "Split" || layout === "Side by side") && pane(false)}
                 {pane(true)}
+                {layout === "Split" && hasDiff && leftEntry && split > 10 && (
+                  <span className="corner-pill left">Before #{leftEntry.seq}</span>
+                )}
+                {layout === "Split" && hasDiff && rightEntry && split < 90 && (
+                  <span className="corner-pill right">After #{rightEntry.seq}</span>
+                )}
                 {layout === "Split" && (
                   <div
+                    ref={dividerRef}
                     className="divider"
                     role="slider"
                     tabIndex={0}
@@ -1292,14 +1848,17 @@ export function App() {
                     aria-valuemin={0}
                     aria-valuemax={100}
                     aria-valuenow={split}
-                    style={{ left: "clamp(2px," + split + "%,100% - 2px)" }}
+                    style={{ left: "clamp(2px, var(--split, 50%), 100% - 2px)" }}
                     onPointerDown={(e) => {
                       e.currentTarget.setPointerCapture(e.pointerId);
-                      drag(e);
+                      dragBoundsRef.current = splitContainerRef.current?.getBoundingClientRect() ?? null;
+                      applyLiveSplit(e.clientX);
                     }}
                     onPointerMove={(e) => {
-                      if (e.currentTarget.hasPointerCapture(e.pointerId)) drag(e);
+                      if (e.currentTarget.hasPointerCapture(e.pointerId)) applyLiveSplit(e.clientX);
                     }}
+                    onPointerUp={endDrag}
+                    onPointerCancel={endDrag}
                     onDoubleClick={() => setSplit(50)}
                     onKeyDown={(e) => {
                       const v = ({ ArrowLeft: split - 5, ArrowRight: split + 5, Home: 0, End: 100 } as Record<string, number>)[e.key];
@@ -1373,6 +1932,21 @@ export function App() {
 
             {showCodeDiff && fileDiffs.length > 0 && (
               <section className="code-diff" aria-label="Source code differences">
+                <div className="diff-toolbar">
+                  <small>
+                    {fileDiffs.length} {fileDiffs.length === 1 ? "file" : "files"} changed
+                  </small>
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(formatUnifiedDiff(fileDiffs)).catch(() => {});
+                      setNotice("Copied unified diff.");
+                    }}
+                  >
+                    Copy diff
+                  </button>
+                </div>
                 {fileDiffs.map((fd) => (
                   <div className="diff-file" key={fd.file}>
                     <div className="diff-file-head">
@@ -1381,16 +1955,26 @@ export function App() {
                         <em className="add">+{fd.added}</em> <em className="del">-{fd.removed}</em>
                       </span>
                     </div>
-                    {fd.hunks.map((hunk, idx) => (
-                      <pre key={idx}>
-                        {hunk.lines.map((line, lIdx) => (
-                          <div key={lIdx} className={"dl " + line.kind}>
-                            <span>{line.kind === "add" ? "+ " : line.kind === "del" ? "− " : "  "}</span>
-                            {line.text}
-                          </div>
-                        ))}
-                      </pre>
-                    ))}
+                    {fd.hunks.map((hunk, idx) => {
+                      let oldNo = hunk.oldStart;
+                      let newNo = hunk.newStart;
+                      return (
+                        <pre key={idx}>
+                          {hunk.lines.map((line, lIdx) => {
+                            const oNum = line.kind === "add" ? "" : String(oldNo++);
+                            const nNum = line.kind === "del" ? "" : String(newNo++);
+                            return (
+                              <div key={lIdx} className={"dl " + line.kind}>
+                                <span className="ln" aria-hidden="true">{oNum}</span>
+                                <span className="ln" aria-hidden="true">{nNum}</span>
+                                <span>{line.kind === "add" ? "+ " : line.kind === "del" ? "− " : "  "}</span>
+                                {line.text}
+                              </div>
+                            );
+                          })}
+                        </pre>
+                      );
+                    })}
                   </div>
                 ))}
               </section>
@@ -1399,7 +1983,7 @@ export function App() {
             {showChanges && pair && (
               <nav aria-label="Visual changes">
                 {pair.changes.map((c) => (
-                  <button key={c.changeId} aria-pressed={active === c} onClick={() => choose(c)}>
+                  <button key={c.changeId} type="button" aria-pressed={active === c} onClick={() => choose(c)}>
                     <b>{c.kind.replace("_", " ")}</b> {c.section} · {c.summary}
                   </button>
                 ))}
@@ -1417,23 +2001,28 @@ export function App() {
                           key={t.key}
                           className={idx === focusedIdx ? "t-chip active" : "t-chip"}
                           title={t.element.selector}
-                          onClick={() => setFocusedIdx(idx)}
                         >
-                          <span className="t-num">{idx + 1}</span>
-                          <button className="t-label" aria-pressed={idx===focusedIdx} onClick={()=>setFocusedIdx(idx)}>{targetLabel(t.element)}</button>
                           <button
+                            type="button"
+                            className="t-select"
+                            aria-pressed={idx === focusedIdx}
+                            onClick={() => setFocusedIdx(idx)}
+                          >
+                            <span className="t-num">{idx + 1}</span>
+                            <span className="t-label">{targetLabel(t.element)}</span>
+                          </button>
+                          <button
+                            type="button"
                             className="t-rm"
                             aria-label={`Remove target ${idx + 1}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              removeTarget(idx);
-                            }}
+                            onClick={() => removeTarget(idx)}
                           >
                             ×
                           </button>
                         </div>
                       ))}
                       <button
+                        type="button"
                         className={multiMode ? "chip-add active-btn" : "chip-add"}
                         aria-pressed={multiMode}
                         title="Toggle multi-select mode (or hold Shift while clicking)"
@@ -1444,7 +2033,17 @@ export function App() {
                     </div>
 
                     <div className="dock-controls">
-                      <button className="ghost" aria-expanded={details} onClick={()=>setDetails(!details)}>Details {details?"⌃":"⌄"}</button>
+                      {parentCandidate && (
+                        <button
+                          type="button"
+                          className="ghost"
+                          title={`Step up to enclosing ${parentCandidate.domId ? `#${parentCandidate.domId}` : `<${parentCandidate.tag}>`}`}
+                          onClick={stepUpToParent}
+                        >
+                          ↑ Parent
+                        </button>
+                      )}
+                      <button type="button" className="ghost" aria-expanded={details} onClick={()=>setDetails(!details)}>Details {details?"⌃":"⌄"}</button>
                       {focusedTarget && (
                         <select
                           aria-label="Scope"
@@ -1461,6 +2060,7 @@ export function App() {
                       {bridge.canUpdateModelContext && (
                         autoAttach ? (
                           <button
+                            type="button"
                             className={isSynced ? "sync-pill ok" : "sync-pill"}
                             title="Targets auto-sync to chat on click — click to re-sync now"
                             onClick={() => void syncTargetsToChat(targets, true)}
@@ -1472,7 +2072,7 @@ export function App() {
                                 : "Syncing…"}
                           </button>
                         ) : (
-                          <button className="primary" onClick={() => void syncTargetsToChat(targets, true)}>
+                          <button type="button" className="primary" onClick={() => void syncTargetsToChat(targets, true)}>
                             Attach {targets.length > 1 ? `${targets.length} targets` : "to chat"}
                           </button>
                         )
@@ -1480,6 +2080,7 @@ export function App() {
 
                       {(syncState === "fallback" || !bridge.canUpdateModelContext) && pair && timeline && (
                         <button
+                          type="button"
                           className="ghost"
                           onClick={async () => {
                             const {text} = buildContextPayload(timeline.workspacePath, rightEntry?.url, targets);
@@ -1493,16 +2094,18 @@ export function App() {
 
                       {canUndo && (
                         <button
+                          type="button"
                           className="danger"
                           disabled={busyAction === "undo"}
                           onClick={() => runUndoRedo({ undo: true })}
-                          title="Undo the last change on disk"
+                          title="Undo the last change on disk (Ctrl+Z)"
                         >
                           ↩ Undo
                         </button>
                       )}
 
                       <button
+                        type="button"
                         className="icon-btn"
                         aria-label="Clear selection"
                         title="Clear all targets (Esc)"
@@ -1515,7 +2118,12 @@ export function App() {
                         ✕
                       </button>
                     </div>
-                    {details && focusedTarget && <ElementDetails element={focusedTarget.element}/>}
+                    {details && focusedTarget && (
+                      <ElementDetails
+                        element={focusedTarget.element}
+                        onCopy={(label) => setNotice(`Copied ${label}.`)}
+                      />
+                    )}
                   </>
                 ) : (
                   <>
@@ -1594,13 +2202,6 @@ export function App() {
           }}>Restore files</button>
         </div>
       </dialog>
-      {error && <p role="alert">{error}</p>}
-      {notice && (
-        <p role="status" aria-live="polite" className="notice">
-          <span>{notice}</span>
-          <button className="ghost" aria-label="Dismiss" onClick={() => setNotice("")}>✕</button>
-        </p>
-      )}
     </main>
   );
 }

@@ -74,6 +74,7 @@ export class DurableHistoryStore {
   readonly dbPath: string;
   readonly cas: ContentAddressedBlobStore;
   private db: DatabaseSync;
+  private txDepth = 0;
 
   constructor(storeDir?: string) {
     this.storeDir = path.resolve(storeDir || getDefaultStoreDir());
@@ -84,9 +85,25 @@ export class DurableHistoryStore {
 
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA synchronous = FULL;");
+    this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.initSchema();
+  }
+
+  runInTransaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) return fn();
+    this.txDepth += 1;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    } finally {
+      this.txDepth -= 1;
+    }
   }
 
   close(): void {
@@ -179,6 +196,18 @@ export class DurableHistoryStore {
       CREATE INDEX IF NOT EXISTS idx_checkpoints_project_seq
         ON checkpoints(project_id, seq);
 
+      CREATE INDEX IF NOT EXISTS idx_checkpoints_project_app_seq
+        ON checkpoints(project_id, app_id, seq);
+
+      CREATE INDEX IF NOT EXISTS idx_apps_project_id
+        ON apps(project_id);
+
+      CREATE INDEX IF NOT EXISTS idx_privacy_rules_project_id
+        ON privacy_rules(project_id);
+
+      CREATE INDEX IF NOT EXISTS idx_monitoring_spans_project_id
+        ON monitoring_spans(project_id);
+
       CREATE TABLE IF NOT EXISTS diffs (
         diff_id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL,
@@ -187,6 +216,9 @@ export class DurableHistoryStore {
         result_json TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE INDEX IF NOT EXISTS idx_diffs_project_id
+        ON diffs(project_id);
 
       CREATE TABLE IF NOT EXISTS proposals (
         proposal_id TEXT PRIMARY KEY,
@@ -220,11 +252,13 @@ export class DurableHistoryStore {
 
   putBlob(data: Buffer, category: BlobCategory): string {
     const res = this.cas.putBuffer(data);
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO blob_catalog (hash, category, size, created_at) VALUES (?, ?, ?, ?)`,
-      )
-      .run(res.hash, category, res.size, new Date().toISOString());
+    if (!res.existed) {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO blob_catalog (hash, category, size, created_at) VALUES (?, ?, ?, ?)`,
+        )
+        .run(res.hash, category, res.size, new Date().toISOString());
+    }
     return res.hash;
   }
 
@@ -428,6 +462,52 @@ export class DurableHistoryStore {
     }));
   }
 
+  getProjectCheckpointStats(): Array<{
+    projectId: string;
+    appId: string;
+    checkpointCount: number;
+    latestTimestamp: string;
+    latestUrl?: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT
+           c.project_id,
+           c.app_id,
+           agg.cnt AS checkpoint_count,
+           c.timestamp AS latest_timestamp,
+           c.evidence_json AS latest_evidence_json
+         FROM (
+           SELECT project_id, app_id, COUNT(*) AS cnt, MAX(seq) AS max_seq
+           FROM checkpoints
+           GROUP BY project_id, app_id
+         ) agg
+         JOIN checkpoints c
+           ON c.project_id = agg.project_id
+          AND c.app_id = agg.app_id
+          AND c.seq = agg.max_seq`,
+      )
+      .all() as Array<Record<string, any>>;
+    return rows.map((r) => {
+      let latestUrl: string | undefined;
+      if (r.latest_evidence_json) {
+        try {
+          const ev = JSON.parse(r.latest_evidence_json);
+          if (typeof ev?.url === "string") latestUrl = ev.url;
+        } catch {
+          // ignore malformed evidence
+        }
+      }
+      return {
+        projectId: r.project_id,
+        appId: r.app_id,
+        checkpointCount: Number(r.checkpoint_count ?? 0),
+        latestTimestamp: r.latest_timestamp,
+        latestUrl,
+      };
+    });
+  }
+
   checkpointCount(): number {
     return Number(this.db.prepare("SELECT COUNT(*) AS n FROM checkpoints").get()?.n ?? 0);
   }
@@ -564,15 +644,25 @@ export class DurableHistoryStore {
     }
 
     const liveRefs = this.collectAllReferencedHashes();
+    const toRemove: string[] = [];
     let reclaimedBlobs = 0;
     for (const hash of this.cas.listAllHashes()) {
       if (!liveRefs.has(hash)) {
         if (this.cas.deleteBlob(hash)) {
           reclaimedBlobs += 1;
         }
-        this.db.prepare(`DELETE FROM blob_catalog WHERE hash = ?`).run(hash);
-        this.db.prepare(`DELETE FROM manifests WHERE manifest_hash = ?`).run(hash);
+        toRemove.push(hash);
       }
+    }
+    if (toRemove.length > 0) {
+      this.runInTransaction(() => {
+        const delCatalog = this.db.prepare(`DELETE FROM blob_catalog WHERE hash = ?`);
+        const delManifest = this.db.prepare(`DELETE FROM manifests WHERE manifest_hash = ?`);
+        for (const hash of toRemove) {
+          delCatalog.run(hash);
+          delManifest.run(hash);
+        }
+      });
     }
     return { deleted: true, reclaimedBlobs };
   }
@@ -888,14 +978,41 @@ export class DurableHistoryStore {
   }
 
   private collectAllReferencedHashes(): Set<string> {
-    const rows = this.db.prepare(`SELECT * FROM checkpoints`).all() as Record<string, any>[];
-    const checkpoints = rows.map((r) => this.rowToCheckpoint(r));
+    const rows = this.db
+      .prepare(
+        `SELECT source_manifest_hash, dependency_manifest_hash, build_output_manifest_hash,
+                screenshot_hash, thumbnail_hash, stitched_screenshot_hash, element_map_hash
+         FROM checkpoints`,
+      )
+      .all() as Record<string, any>[];
+    const checkpoints = rows.map((r) => ({
+      sourceManifestHash: r.source_manifest_hash ?? undefined,
+      dependencyManifestHash: r.dependency_manifest_hash ?? undefined,
+      buildOutputManifestHash: r.build_output_manifest_hash ?? undefined,
+      screenshotHash: r.screenshot_hash ?? undefined,
+      thumbnailHash: r.thumbnail_hash ?? undefined,
+      stitchedScreenshotHash: r.stitched_screenshot_hash ?? undefined,
+      elementMapHash: r.element_map_hash ?? undefined,
+    }));
     return this.collectReferencedHashesForCheckpoints(checkpoints);
   }
 
-  private collectReferencedHashesForCheckpoints(checkpoints: CheckpointRecord[]): Set<string> {
+  private collectReferencedHashesForCheckpoints(
+    checkpoints: Array<
+      Pick<
+        CheckpointRecord,
+        | "sourceManifestHash"
+        | "dependencyManifestHash"
+        | "buildOutputManifestHash"
+        | "screenshotHash"
+        | "thumbnailHash"
+        | "stitchedScreenshotHash"
+        | "elementMapHash"
+      >
+    >,
+  ): Set<string> {
     const refs = new Set<string>();
-    const manifestHashes: string[] = [];
+    const manifestHashes = new Set<string>();
 
     for (const cp of checkpoints) {
       for (const h of [
@@ -905,7 +1022,7 @@ export class DurableHistoryStore {
       ]) {
         if (h) {
           refs.add(h);
-          manifestHashes.push(h);
+          manifestHashes.add(h);
         }
       }
       for (const h of [

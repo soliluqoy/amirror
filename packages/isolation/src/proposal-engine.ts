@@ -30,6 +30,7 @@ export interface ProposalBuildResult {
   editUnits: ProposalEditUnit[];
   acceptedIds: string[];
   previewRevision: string;
+  previewFileHashes?: Record<string, string>;
   previewCopyDir: string;
   runnerBackend: IsolationBackend;
   runnerReason: string;
@@ -56,6 +57,47 @@ export class UnseenRevisionError extends Error {
   }
 }
 
+const SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".vcr-tmp",
+  "dist",
+  "build",
+  ".next",
+  ".nuxt",
+  ".svelte-kit",
+  ".wrangler",
+  "out",
+  "coverage",
+  ".cache",
+  "vendor",
+]);
+
+function hashBuffer(buf: Buffer): string {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function computeRevisionHash(fileHashes: Record<string, string>): string {
+  const sortedKeys = Object.keys(fileHashes).sort();
+  return crypto
+    .createHash("sha256")
+    .update(sortedKeys.map((k) => `${k}:${fileHashes[k]}`).join("\n"))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function readGitIndexTree(absRoot: string): string | undefined {
+  if (!fs.existsSync(path.join(absRoot, ".git"))) return undefined;
+  try {
+    return execFileSync("git", ["write-tree"], {
+      cwd: absRoot,
+      encoding: "utf8",
+    }).trim();
+  } catch {
+    return undefined;
+  }
+}
+
 export function inventoryWorkspace(projectRoot: string): {
   fileHashes: Record<string, string>;
   revisionHash: string;
@@ -66,7 +108,7 @@ export function inventoryWorkspace(projectRoot: string): {
 
   function walk(dir: string, relBase: string): void {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === ".git" || entry.name === "node_modules" || entry.name === ".vcr-tmp") {
+      if (SKIP_DIRS.has(entry.name)) {
         continue;
       }
       const full = path.join(dir, entry.name);
@@ -74,33 +116,17 @@ export function inventoryWorkspace(projectRoot: string): {
       if (entry.isDirectory()) {
         walk(full, rel);
       } else if (entry.isFile()) {
-        const buf = fs.readFileSync(full);
-        fileHashes[rel] = crypto.createHash("sha256").update(buf).digest("hex");
+        fileHashes[rel] = hashBuffer(fs.readFileSync(full));
       }
     }
   }
   walk(absRoot, "");
 
-  const sortedKeys = Object.keys(fileHashes).sort();
-  const revHash = crypto
-    .createHash("sha256")
-    .update(sortedKeys.map((k) => `${k}:${fileHashes[k]}`).join("\n"))
-    .digest("hex")
-    .slice(0, 16);
-
-  let gitIndexTree: string | undefined;
-  if (fs.existsSync(path.join(absRoot, ".git"))) {
-    try {
-      gitIndexTree = execFileSync("git", ["write-tree"], {
-        cwd: absRoot,
-        encoding: "utf8",
-      }).trim();
-    } catch {
-      // Non-fatal if repo has no commits/index yet
-    }
-  }
-
-  return { fileHashes, revisionHash: revHash, gitIndexTree };
+  return {
+    fileHashes,
+    revisionHash: computeRevisionHash(fileHashes),
+    gitIndexTree: readGitIndexTree(absRoot),
+  };
 }
 
 function copyWorkspaceToDisposable(projectRoot: string, copyDir: string): void {
@@ -109,7 +135,7 @@ function copyWorkspaceToDisposable(projectRoot: string, copyDir: string): void {
 
   function copyWalk(src: string, dst: string): void {
     for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-      if (entry.name === ".git" || entry.name === "node_modules" || entry.name === ".vcr-tmp") {
+      if (SKIP_DIRS.has(entry.name)) {
         continue;
       }
       const srcPath = path.join(src, entry.name);
@@ -118,7 +144,7 @@ function copyWorkspaceToDisposable(projectRoot: string, copyDir: string): void {
         fs.mkdirSync(dstPath, { recursive: true });
         copyWalk(srcPath, dstPath);
       } else if (entry.isFile()) {
-        fs.copyFileSync(srcPath, dstPath);
+        fs.copyFileSync(srcPath, dstPath, fs.constants.COPYFILE_FICLONE);
       }
     }
   }
@@ -280,6 +306,7 @@ ${params.verifyScript || 'console.log("ISOLATED_VERIFY_OK");'}
     editUnits: params.editUnits,
     acceptedIds: resolvedIds,
     previewRevision: previewInv.revisionHash,
+    previewFileHashes: previewInv.fileHashes,
     previewCopyDir: copyDir,
     runnerBackend: runRes.backend,
     runnerReason: runRes.reason,
@@ -396,9 +423,6 @@ export async function applyApprovedProposal(
       saved.selectedIdsJson !== JSON.stringify(proposal.acceptedIds)) {
     throw new UnseenRevisionError("This preview is no longer pending or has changed.");
   }
-  const preview = inventoryWorkspace(proposal.previewCopyDir);
-  if (preview.revisionHash !== proposal.previewRevision)
-    throw new UnseenRevisionError("Preview contents changed. Rebuild and re-approve.");
   const touchedRelPaths = Array.from(
     new Set(
       proposal.editUnits
@@ -407,11 +431,16 @@ export async function applyApprovedProposal(
     ),
   );
 
-  // 3. External file drift check
-  const currentInv = inventoryWorkspace(proposal.projectRoot);
+  // 3. Targeted external drift check on touched files + Git index check (avoids full-repo re-hash)
   const driftedFiles: string[] = [];
   for (const rel of touchedRelPaths) {
-    if (currentInv.fileHashes[rel] !== proposal.baseFileHashes[rel]) {
+    const absFile = path.join(proposal.projectRoot, rel);
+    if (!Object.hasOwn(proposal.baseFileHashes, rel) || !fs.existsSync(absFile)) {
+      driftedFiles.push(rel);
+      continue;
+    }
+    const currentHash = hashBuffer(fs.readFileSync(absFile));
+    if (currentHash !== proposal.baseFileHashes[rel]) {
       driftedFiles.push(rel);
     }
   }
@@ -426,17 +455,39 @@ export async function applyApprovedProposal(
     );
   }
 
-  if (currentInv.revisionHash !== proposal.baseRevision || currentInv.gitIndexTree !== proposal.baseGitIndexTree)
+  const preGitIndexTree = readGitIndexTree(proposal.projectRoot);
+  if (preGitIndexTree !== proposal.baseGitIndexTree) {
     throw new StaleApprovalError("Workspace or staged changes differ from the approved baseline.", []);
-  // Read and check every byte that will be installed before writing to the workspace.
-  const verified = touchedRelPaths.map(rel => {
-    if (!Object.hasOwn(currentInv.fileHashes, rel) || !Object.hasOwn(preview.fileHashes, rel))
+  }
+
+  // Verify every preview byte that will be installed against the approved preview hashes.
+  let expectedPreviewHashes = proposal.previewFileHashes;
+  if (!expectedPreviewHashes) {
+    const preview = inventoryWorkspace(proposal.previewCopyDir);
+    if (preview.revisionHash !== proposal.previewRevision) {
+      throw new UnseenRevisionError("Preview contents changed. Rebuild and re-approve.");
+    }
+    expectedPreviewHashes = preview.fileHashes;
+  }
+
+  const verified: Buffer[] = [];
+  const verifiedHashes: string[] = [];
+  for (const rel of touchedRelPaths) {
+    if (!Object.hasOwn(proposal.baseFileHashes, rel) || !Object.hasOwn(expectedPreviewHashes, rel)) {
       throw new UnseenRevisionError("Missing approved project file.");
-    const bytes = fs.readFileSync(path.join(proposal.previewCopyDir, rel));
-    if (crypto.createHash("sha256").update(bytes).digest("hex") !== preview.fileHashes[rel])
-      throw new UnseenRevisionError("Preview file changed during review.");
-    return bytes;
-  });
+    }
+    const previewFilePath = path.join(proposal.previewCopyDir, rel);
+    if (!fs.existsSync(previewFilePath)) {
+      throw new UnseenRevisionError("Missing approved preview file.");
+    }
+    const bytes = fs.readFileSync(previewFilePath);
+    const actualHash = hashBuffer(bytes);
+    if (actualHash !== expectedPreviewHashes[rel]) {
+      throw new UnseenRevisionError("Preview contents changed. Rebuild and re-approve.");
+    }
+    verified.push(bytes);
+    verifiedHashes.push(actualHash);
+  }
 
   // 4. Write recovery journal BEFORE touching any file in projectRoot
   const journalDir = path.join(store.storeDir, "journals", approval.operationId);
@@ -465,7 +516,7 @@ export async function applyApprovedProposal(
     for (let i = 0; i < touchedRelPaths.length; i++) {
       const rel = touchedRelPaths[i];
       const dst = path.join(proposal.projectRoot, rel);
-      if (crypto.createHash("sha256").update(fs.readFileSync(dst)).digest("hex") !== currentInv.fileHashes[rel])
+      if (hashBuffer(fs.readFileSync(dst)) !== proposal.baseFileHashes[rel])
         throw new StaleApprovalError("File changed during apply", [rel]);
       const tmpDst = dst + "." + crypto.randomUUID() + ".vcr-apply-tmp";
       try {
@@ -496,18 +547,23 @@ export async function applyApprovedProposal(
     throw err;
   }
 
-  // 6. Verify written files and Git index preservation
-  const postInv = inventoryWorkspace(proposal.projectRoot);
+  // 6. Compute post-apply revision incrementally + verify Git index preservation
+  const postFileHashes: Record<string, string> = { ...proposal.baseFileHashes };
+  for (let i = 0; i < touchedRelPaths.length; i++) {
+    postFileHashes[touchedRelPaths[i]] = verifiedHashes[i];
+  }
+  const appliedRevision = computeRevisionHash(postFileHashes);
+  const postGitIndexTree = readGitIndexTree(proposal.projectRoot);
   const gitIndexPreserved =
     proposal.baseGitIndexTree === undefined ||
-    postInv.gitIndexTree === proposal.baseGitIndexTree;
+    postGitIndexTree === proposal.baseGitIndexTree;
 
   // Persist apply receipt BEFORE post-apply capture so a failed capture never triggers a re-apply
   const receipt: ApplyReceiptRecord = {
     operationId: approval.operationId,
     proposalId: proposal.proposalId,
     projectId: proposal.projectId,
-    appliedRevision: postInv.revisionHash,
+    appliedRevision,
     filesTouched: touchedRelPaths,
     gitIndexPreserved,
     appliedAt: new Date().toISOString(),

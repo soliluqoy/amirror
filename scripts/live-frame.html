@@ -10,7 +10,7 @@ const [site,preview]=document.querySelectorAll("iframe");
 const host=location.hash.slice(1);
 if(!/^http:\/\/127\.0\.0\.1:\d+$/.test(host)||parent===window) throw Error("Open from the viewer");
 const send=(type,data={})=>parent.postMessage({type,...data},host);
-let observer,queued=false,route="",target="",source,mirror,highlight,pinLayer,multiMode=false;
+let observer,queued=false,debounceTimer=0,trialActive=false,lastHeadMarkup="",route="",target="",source,mirror,highlight,pinLayer,multiMode=false;
 const selectedTargets=[];
 const MAX_TARGETS=8;
 const proposals=new Map();
@@ -171,17 +171,32 @@ function scroll(){
 }
 function copy(){
   queued=false;
-  if(!source?.body || !source.defaultView)return;
+  if(trialActive || document.hidden || !source?.body || !source.defaultView)return;
   const now=source.location.href;
-  if(route!==now){route=now;proposals.clear();reset();send("route",{path:(source.location.hash.split("?")[0] || source.location.pathname).slice(0,120)})}
+  if(route!==now){route=now;lastHeadMarkup="";proposals.clear();reset();send("route",{path:(source.location.hash.split("?")[0] || source.location.pathname).slice(0,120)})}
   const clone=source.documentElement.cloneNode(true);
   clone.querySelectorAll(excluded).forEach(n=>n.remove());
   for(const node of clone.querySelectorAll("*")){
     for(const attr of [...node.attributes]) if(/^on/i.test(attr.name)||/^(autofocus|contenteditable|srcdoc|nonce)$/i.test(attr.name))node.removeAttribute(attr.name);
   }
   clone.querySelectorAll("input,textarea").forEach(n=>{n.removeAttribute("value");n.value="";n.textContent=""});
-  const css=source.createElement("style");css.textContent="*{cursor:crosshair!important;scroll-behavior:auto!important}";clone.querySelector("head").append(css);
-  mirror.replaceChild(mirror.adoptNode(clone),mirror.documentElement);
+  const cloneHead=clone.querySelector("head");
+  const cloneBody=clone.querySelector("body");
+  const headMarkup=cloneHead?cloneHead.innerHTML:"";
+  const canSwapBodyOnly=!!(cloneHead && cloneBody && mirror.head && mirror.body && lastHeadMarkup && headMarkup===lastHeadMarkup);
+  if(canSwapBodyOnly){
+    const mirrorHtml=mirror.documentElement;
+    for(const attr of [...mirrorHtml.attributes]) mirrorHtml.removeAttribute(attr.name);
+    for(const attr of [...clone.attributes]) mirrorHtml.setAttribute(attr.name,attr.value);
+    mirrorHtml.replaceChild(mirror.adoptNode(cloneBody),mirror.body);
+  }else{
+    const css=source.createElement("style");
+    css.id="vcr-mirror-base";
+    css.textContent="*{cursor:crosshair!important;scroll-behavior:auto!important}";
+    (cloneHead || clone).append(css);
+    mirror.replaceChild(mirror.adoptNode(clone),mirror.documentElement);
+    lastHeadMarkup=headMarkup;
+  }
   highlight=mirror.createElement("div");
   highlight.hidden=true;highlight.style.cssText="position:fixed;z-index:2147483647;pointer-events:none;background:#19cbb614;border-radius:3px";
   pinLayer=mirror.createElement("div");
@@ -189,7 +204,29 @@ function copy(){
   mirror.body.append(pinLayer,highlight);
   paint();scroll();
 }
-function queue(){if(!queued){queued=true;requestAnimationFrame(copy)}}
+function queueNow(){
+  if(debounceTimer){clearTimeout(debounceTimer);debounceTimer=0}
+  if(!queued){queued=true;requestAnimationFrame(copy)}
+}
+function queue(){
+  if(trialActive || document.hidden)return;
+  if(debounceTimer)clearTimeout(debounceTimer);
+  debounceTimer=setTimeout(()=>{
+    debounceTimer=0;
+    if(!queued && !trialActive && !document.hidden){queued=true;requestAnimationFrame(copy)}
+  },150);
+}
+function syncObserverState(){
+  if(!observer || !source?.documentElement)return;
+  if(trialActive || document.hidden){
+    observer.disconnect();
+    if(debounceTimer){clearTimeout(debounceTimer);debounceTimer=0}
+  }else{
+    observer.observe(source.documentElement,{subtree:true,childList:true,attributes:true,characterData:true});
+    queueNow();
+  }
+}
+document.addEventListener("visibilitychange",syncObserverState);
 mirror=preview.contentDocument;
 mirror.addEventListener("pointermove",e=>{if(!selectedTargets.length || multiMode || e.shiftKey)outline(e.target)},true);
 mirror.addEventListener("pointerdown",e=>{e.preventDefault();e.stopPropagation();if(e.button===0)select(e.target,multiMode||e.shiftKey||e.ctrlKey||e.metaKey)},true);
@@ -197,12 +234,13 @@ for(const type of ["click","submit","auxclick","keydown","dragstart"])mirror.add
 mirror.addEventListener("wheel",e=>{e.preventDefault();source?.defaultView?.scrollBy(e.deltaX,e.deltaY)}, {passive:false});
 site.onload=()=>{
   observer?.disconnect();
+  lastHeadMarkup="";
   try{source=site.contentDocument;if(!source)throw Error();
-    observer=new MutationObserver(queue);observer.observe(source.documentElement,{subtree:true,childList:true,attributes:true,characterData:true});
-    site.contentWindow.addEventListener("hashchange",queue);
+    observer=new MutationObserver(queue);
+    site.contentWindow.addEventListener("hashchange",queueNow);
     site.contentWindow.addEventListener("scroll",scroll,{passive:true});
     site.contentWindow.addEventListener("resize",()=>requestAnimationFrame(()=>{scroll();paint()}));
-    queue();send("ready");
+    syncObserverState();send("ready");
   }catch{send("unavailable")}
 };
 window.addEventListener("message",e=>{
@@ -212,7 +250,8 @@ window.addEventListener("message",e=>{
     document.body.style.setProperty("--split",Math.min(80,Math.max(20,m.percent))+"%");
     requestAnimationFrame(()=>{scroll();paint()});
   }
-  if(m.type==="reset"){multiMode=false;reset();queue()}
+  if(m.type==="trial-mode"){trialActive=!!m.active;syncObserverState()}
+  if(m.type==="reset"){multiMode=false;reset();queueNow()}
   if(m.type==="multi-mode"){multiMode=!!m.enabled}
   if(m.type==="remove-target"){
     const idx=selectedTargets.findIndex(t=>t.selector===m.selector);

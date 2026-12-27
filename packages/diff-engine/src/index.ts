@@ -9,7 +9,7 @@ import {
   type ElementNode,
 } from "@vcr/contracts";
 import { matchAndDiffElements, resolveTargetSelection } from "./matcher.js";
-import { mapElementToSource } from "./source-mapper.js";
+import { createWorkspaceSourceIndex, mapElementToSource } from "./source-mapper.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_PATH = path.join(__dirname, "pixel-worker.js");
@@ -35,10 +35,33 @@ export interface PixelWorkerResult {
   diffPng: Buffer | null;
 }
 
+function readPngDimensions(buf: Buffer): { width: number; height: number } {
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  return { width: 0, height: 0 };
+}
+
 export function runPixelDiffInWorker(
   beforePng: Buffer,
   afterPng: Buffer,
 ): Promise<PixelWorkerResult> {
+  if (beforePng.equals(afterPng)) {
+    const { width, height } = readPngDimensions(beforePng);
+    return Promise.resolve({
+      pixelDiffRatio: 0,
+      diffPixels: 0,
+      width,
+      height,
+      diffPng: null,
+    });
+  }
   return new Promise((resolve, reject) => {
     const worker = new Worker(WORKER_PATH, {
       workerData: { beforePng, afterPng },
@@ -123,13 +146,14 @@ export async function compareCheckpoints(
     Promise.resolve(matchAndDiffElements(input.beforeElements, input.afterElements)),
   ]);
 
-  // Enrich changes with source hints if workspaceRoot provided
-  if (input.workspaceRoot) {
+  // Enrich changes with source hints if workspaceRoot provided (read workspace files at most once)
+  if (input.workspaceRoot && domResult.changes.length > 0) {
     const afterById = new Map(input.afterElements.map((e) => [e.nodeId, e]));
+    const sourceIndex = createWorkspaceSourceIndex(input.workspaceRoot);
     for (const chg of domResult.changes) {
       const node = chg.afterNodeId ? afterById.get(chg.afterNodeId) : undefined;
       if (node) {
-        const mapped = mapElementToSource(input.workspaceRoot, node);
+        const mapped = mapElementToSource(input.workspaceRoot, node, sourceIndex);
         if (mapped.mapped) {
           chg.sourceHint = {
             file: mapped.file,
@@ -167,4 +191,8 @@ export async function compareCheckpoints(
 }
 
 export { matchAndDiffElements, resolveTargetSelection } from "./matcher.js";
-export { mapElementToSource } from "./source-mapper.js";
+export {
+  createWorkspaceSourceIndex,
+  mapElementToSource,
+  type WorkspaceSourceIndex,
+} from "./source-mapper.js";

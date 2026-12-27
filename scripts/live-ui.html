@@ -17,8 +17,12 @@ code{color:var(--accent);flex:1}#answer{max-height:14vh;overflow:auto;white-spac
 [hidden]{display:none!important}button:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 @media(max-width:780px){.bar small,header strong{display:none}header,footer,.bar{padding:8px}.row,header{gap:6px;flex-wrap:wrap}button{padding:6px 10px}}
 dialog{width:min(860px,94vw);max-height:90dvh;background:var(--bg);color:inherit;border:1px solid var(--line);border-radius:14px;padding:20px;box-shadow:0 20px 60px #0009}
-dialog::backdrop{background:#030608b0}dialog h2{font-size:18px;margin:0}dialog pre{font:13.5px/1.55 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;padding:9px 12px;margin:0}
+dialog::backdrop{background:#030608b0}dialog h2{font-size:18px;margin:0}dialog pre{font:13px/1.5 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;padding:9px 12px;margin:0}
 .minus{background:var(--danger-bg);color:var(--danger-fg)}.plus{background:var(--accent-soft);color:var(--accent)}
+.ctx{color:var(--muted)}.hunk-sep{padding:3px 12px;font:11.5px/1.4 Consolas,monospace;color:var(--muted);background:var(--surface);border-block:1px solid var(--line);user-select:none}
+.dl-row{display:flex;gap:10px;padding:1px 12px;font:13px/1.5 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.dl-row .ln{flex:none;width:40px;text-align:right;color:var(--muted);opacity:.7;user-select:none}
+.dl-row .tx{flex:1;min-width:0}
 #diff{position:relative;max-height:44vh;overflow:auto;margin:14px 0;border:1px solid var(--line);border-radius:10px}#diff strong{display:block;padding:8px 12px;background:var(--surface);font:13px monospace}
 #reviewError{color:var(--danger-fg);margin:6px 0}#items{display:flex;gap:6px;overflow:auto;max-width:34vw}
 #items button{white-space:nowrap;padding:5px 10px;font-size:13px}#items .pending{border-color:var(--accent-border);color:var(--accent)}#items .applied{color:var(--accent);border-color:var(--accent-border)}#items .rejected,#items .undone{opacity:.58}
@@ -104,11 +108,11 @@ textarea{min-width:min(220px,100%);border-radius:12px;background:var(--bg)}
 </div>
 <div id="inspector" hidden></div>
 <p id="notice">Connecting to the local site…</p>
-<div id="stage"><div id="splitGrip" tabindex="0" role="separator" aria-label="Resize previews" title="Drag to resize. Double-click or press Enter for equal widths." aria-orientation="vertical" aria-valuenow="50" aria-valuemin="20" aria-valuemax="80"></div><iframe title="Live workbench" id="work" hidden></iframe><iframe title="Interactive test" id="trial" sandbox="allow-scripts" referrerpolicy="no-referrer" hidden></iframe></div><iframe title="History" id="past" hidden></iframe>
+<div id="stage"><div id="splitGrip" tabindex="0" role="separator" aria-label="Resize previews" title="Drag to resize. Double-click or press Enter for equal widths." aria-orientation="vertical" aria-valuenow="50" aria-valuemin="20" aria-valuemax="80"></div><iframe title="Live workbench" id="work" hidden></iframe><iframe title="Interactive test" id="trial" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" hidden></iframe></div><iframe title="History" id="past" hidden></iframe>
 <footer hidden><form>
 <div class="row"><div id="targetChips"></div><code id="target" hidden></code><button type="button" id="multiBtn" aria-pressed="false" title="Click multiple elements on the right pane (or hold Shift+Click)">+ Multi</button><button type="button" id="parent">Select parent</button><button type="button" id="remove" hidden>Remove edit</button><button type="button" id="copy" hidden>Copy CSS</button><button type="button" id="reset">Cancel (Esc)</button></div>
 <div id="answer" role="status" aria-live="polite" hidden></div>
-<div class="row"><textarea aria-label="Change request" placeholder="Describe the visual, functional, or backend change you want…" rows="1" required maxlength="2000"></textarea><button class="primary" id="ask">Ask __PROVIDER_LABEL__</button></div>
+<div class="row"><textarea aria-label="Change request" placeholder="Describe the visual, functional, or backend change you want…" rows="1" required maxlength="2000"></textarea><button type="button" id="cancelAsk" class="danger" hidden>Cancel</button><button class="primary" id="ask">Ask __PROVIDER_LABEL__</button></div>
 <small id="note">Sends your request, selector and styles to a separate __PROVIDER_LABEL__ session. Shift+Click (or + Multi) to target multiple elements. Ctrl + Enter to send.</small>
 </form></footer>
 <script type="module">
@@ -199,6 +203,7 @@ function syncRightBar(){
 function exitTest(){
   testing=null;clearTimeout(trialTimer);trial.hidden=true;trial.removeAttribute("src");
   apiEvents=[];errEvents=[];$("inspector").hidden=true;renderInspector();
+  send("trial-mode",{active:false});
   syncRightBar();
 }
 function setBusyControls(disabled){
@@ -213,7 +218,7 @@ async function runTest(item){
   $("test").textContent="Building…";$("trialStatus").textContent="Starting isolated shadow server…";$("trialStatus").title="";
   try{
     const result=await post("/test",{id:item.id});
-    collapseReview();clear();send("reset");testing=item;
+    collapseReview();clear();send("reset");send("trial-mode",{active:true});testing=item;
     syncRightBar();
     $("trialName").textContent="Testing #"+item.number;
     trial.hidden=false;
@@ -293,6 +298,57 @@ function collapseReview(){
   drawer.close();
   fullscreen(false);
 }
+function computeLineDiff(beforeText,afterText){
+  const a=beforeText.split("\n"),b=afterText.split("\n");
+  if(a.length*b.length>120000){
+    return [...a.map((t,i)=>({kind:"del",oldLine:i+1,newLine:null,text:t})),...b.map((t,i)=>({kind:"add",oldLine:null,newLine:i+1,text:t}))];
+  }
+  const m=a.length,n=b.length;
+  const dp=Array.from({length:m+1},()=>new Uint16Array(n+1));
+  for(let i=m-1;i>=0;i--)for(let j=n-1;j>=0;j--)dp[i][j]=a[i]===b[j]?dp[i+1][j+1]+1:Math.max(dp[i+1][j],dp[i][j+1]);
+  const ops=[];let i=0,j=0;
+  while(i<m&&j<n){
+    if(a[i]===b[j]){ops.push({kind:"ctx",oldLine:i+1,newLine:j+1,text:a[i]});i++;j++;}
+    else if(dp[i+1][j]>=dp[i][j+1]){ops.push({kind:"del",oldLine:i+1,newLine:null,text:a[i]});i++;}
+    else{ops.push({kind:"add",oldLine:null,newLine:j+1,text:b[j]});j++;}
+  }
+  while(i<m){ops.push({kind:"del",oldLine:i+1,newLine:null,text:a[i]});i++;}
+  while(j<n){ops.push({kind:"add",oldLine:null,newLine:j+1,text:b[j]});j++;}
+  return ops;
+}
+function appendDiffBlock(container,beforeText,afterText){
+  const ops=computeLineDiff(beforeText,afterText);
+  const keep=new Uint8Array(ops.length);
+  const ctx=2;
+  for(let i=0;i<ops.length;i++){
+    if(ops[i].kind!=="ctx"){
+      for(let k=Math.max(0,i-ctx);k<=Math.min(ops.length-1,i+ctx);k++)keep[k]=1;
+    }
+  }
+  let skipped=0;
+  for(let i=0;i<ops.length;i++){
+    if(!keep[i]){skipped++;continue}
+    if(skipped>0){
+      const sep=document.createElement("div");sep.className="hunk-sep";
+      sep.textContent="··· "+skipped+" unchanged line"+(skipped===1?"":"s")+" ···";
+      container.append(sep);skipped=0;
+    }
+    const op=ops[i];
+    const row=document.createElement("div");
+    row.className="dl-row "+(op.kind==="del"?"minus":op.kind==="add"?"plus":"ctx");
+    const ln=document.createElement("span");ln.className="ln";
+    ln.textContent=op.kind==="del"?String(op.oldLine):String(op.newLine);
+    const tx=document.createElement("span");tx.className="tx";
+    tx.textContent=(op.kind==="del"?"− ":op.kind==="add"?"+ ":"  ")+op.text;
+    row.append(ln,tx);
+    container.append(row);
+  }
+  if(skipped>0){
+    const sep=document.createElement("div");sep.className="hunk-sep";
+    sep.textContent="··· "+skipped+" unchanged line"+(skipped===1?"":"s")+" ···";
+    container.append(sep);
+  }
+}
 function review(item){
   const same=reviewing?.id===item.id;
   const previousFile=same?$("files").selectedIndex:0;
@@ -303,23 +359,27 @@ function review(item){
   $("instruction").textContent=item.request;
   $("summary").textContent=item.selector+"  ·  "+(item.route||"/")+"  ·  "+item.reply;
   $("diff").replaceChildren();
+  const fileTotals=new Map();
+  for(const edit of item.edits)fileTotals.set(edit.file,(fileTotals.get(edit.file)||0)+1);
+  const fileSeen=new Map();
   for(const edit of item.edits){
-    const file=document.createElement("strong");file.textContent=edit.file;
-    $("files").add(new Option(edit.file));
+    const count=(fileSeen.get(edit.file)||0)+1;
+    fileSeen.set(edit.file,count);
+    const total=fileTotals.get(edit.file)||1;
+    const label=total>1?edit.file+" ("+count+"/"+total+")":edit.file;
+    const file=document.createElement("strong");file.textContent=label;
+    $("files").add(new Option(label));
     $("diff").append(file);
-    for(const [sign,kind,code] of [["− ","minus",edit.before],["+ ","plus",edit.after]]){
-      const pre=document.createElement("pre");pre.className=kind;
-      pre.textContent=code.split("\n").map(line=>sign+line).join("\n");$("diff").append(pre);
-    }
+    appendDiffBlock($("diff"),edit.before,edit.after);
   }
-  $("warning").textContent=item.state==="pending"?"Accept writes these exact edits and lets you Undo in one click.":item.state==="applied"?"Undo restores the exact previous file contents if unchanged since apply.":"No changes pending.";
+  $("warning").textContent=item.state==="pending"?"Accept writes these exact edits (Ctrl+Enter) and lets you Undo in one click.":item.state==="applied"?"Undo restores the exact previous file contents if unchanged since apply.":"No changes pending.";
   $("reviewError").textContent="";
   $("reject").hidden=$("accept").hidden=item.state!=="pending";
   $("test").hidden=!canTest||item.state!=="pending"||item.id===testing?.id;
   if(canTest && item.state==="pending"){
     $("warning").textContent=item.touchesBackend
-      ?"Test both UI and modified backend live in an isolated shadow server (:memory: DB) before accepting."
-      :"Test live on the right with sample data first, or Accept directly (1-click Undo available after).";
+      ?"Press T to test UI + modified backend live in an isolated shadow server (:memory: DB), or Ctrl+Enter to Accept."
+      :"Press T to test live on the right with sample data first, or Ctrl+Enter to Accept (1-click Undo available).";
   }
   $("undo").hidden=item.state!=="applied";
   $("files").selectedIndex=Math.max(0,previousFile);
@@ -368,8 +428,16 @@ function renderLayers(){
   $("remove").hidden=$("copy").hidden=!layers.has(selected?.selector);
 }
 const send=(type,extra={})=>work.contentWindow.postMessage({type,...extra},app);
-async function post(path,data={},key=token){
-  const res=await fetch(path,{method:"POST",headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},body:JSON.stringify(data),credentials:"omit",redirect:"error"});
+async function post(path,data={},key=token,signal=undefined){
+  let res;
+  try{
+    res=await fetch(path,{method:"POST",headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},body:JSON.stringify(data),credentials:"omit",redirect:"error",...(signal?{signal}:{})});
+  }catch(err){
+    if(err?.name==="AbortError")throw Error("Request cancelled.");
+    $("status").textContent="Disconnected";
+    throw Error("Viewer disconnected. Restart AMirror and reload.");
+  }
+  if(ready && $("status").textContent==="Disconnected")$("status").textContent="● Live";
   if([409,422].includes(res.status))throw Error((await res.json()).error);
   if(!res.ok)throw Error(res.status===403?"Start a new viewer to reconnect.":res.status===429?"Wait for the previous request.":"Request failed. Check the local "+aiLabel+" CLI and try again.");
   return res.json();
@@ -427,10 +495,21 @@ $("files").onchange=()=>{
   if(file)$("diff").scrollTop=file.offsetTop-$("diff").offsetTop;
 };
 document.addEventListener("keydown",e=>{
-  if(e.key!=="Escape"||!drawer.open)return;
-  e.preventDefault();e.stopImmediatePropagation();
-  if(drawer.classList.contains("full"))fullscreen(false);
-  else if(!building&&!writing)collapseReview();
+  if(!drawer.open)return;
+  if(e.key==="Escape"){
+    e.preventDefault();e.stopImmediatePropagation();
+    if(drawer.classList.contains("full"))fullscreen(false);
+    else if(!building&&!writing)collapseReview();
+    return;
+  }
+  if(building||writing||!reviewing||reviewing.state!=="pending")return;
+  const tag=document.activeElement?.tagName;
+  if(tag==="TEXTAREA"||tag==="INPUT"||tag==="SELECT")return;
+  if((e.ctrlKey||e.metaKey)&&e.key==="Enter"){
+    e.preventDefault();applyDecision(reviewing,"accept");
+  }else if((e.key==="t"||e.key==="T")&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&canTest&&reviewing.id!==testing?.id){
+    e.preventDefault();runTest(reviewing);
+  }
 },true);
 
 
@@ -462,12 +541,32 @@ window.addEventListener("keydown",e=>{
   if(e.key==="Escape" && !$("review").open && selected){clear();send("reset")}
 });
 function answer(msg){$("answer").hidden=false;$("answer").textContent=msg}
+let askAbort=null,askTimer=0;
+function stopAskUi(){
+  if(askTimer){clearInterval(askTimer);askTimer=0}
+  askAbort=null;
+  $("cancelAsk").hidden=true;
+}
+$("cancelAsk").onclick=()=>{
+  askAbort?.abort();
+  post("/cancel-ask").catch(()=>{});
+  stopAskUi();
+  answer("Request cancelled.");
+};
 input.onkeydown=e=>{if(e.key==="Enter"&&(e.ctrlKey||e.metaKey))document.querySelector("form").requestSubmit()};
 document.querySelector("form").onsubmit=async e=>{
   e.preventDefault();if(!selected||pending||!input.value.trim())return;
-  const id=generation;pending=true;$("ask").disabled=true;input.readOnly=true;answer("Asking "+aiLabel+"…");
+  const id=generation;pending=true;$("ask").disabled=true;input.readOnly=true;
+  const startedAt=Date.now();
+  askAbort=new AbortController();
+  $("cancelAsk").hidden=false;
+  answer("Asking "+aiLabel+"…");
+  askTimer=setInterval(()=>{
+    const sec=Math.max(1,Math.round((Date.now()-startedAt)/1000));
+    answer("Asking "+aiLabel+"… "+sec+"s");
+  },1000);
   try{
-    const data=await post("/ask",{...selected,...(selectedTargets.length>1?{targets:selectedTargets}:{}),previous,route,request:input.value.trim()});
+    const data=await post("/ask",{...selected,...(selectedTargets.length>1?{targets:selectedTargets}:{}),previous,route,request:input.value.trim()},token,askAbort.signal);
     if(sourceMode){
       proposals.set(data.id,data);redraw();
       if(id===generation){input.value="";answer(data.reply);review(data)}
@@ -479,7 +578,7 @@ document.querySelector("form").onsubmit=async e=>{
     }
     answer(data.reply);input.value="";
   }catch(err){if(id===generation)answer(err.message)}
-  finally{pending=false;$("ask").disabled=false;input.readOnly=false}
+  finally{stopAskUi();pending=false;$("ask").disabled=false;input.readOnly=false}
 };
 window.addEventListener("message",async e=>{
   if(testing&&e.source===trial.contentWindow&&e.origin==="null"){
@@ -544,6 +643,6 @@ try{
   if(sourceMode){for(const item of await post("/proposals"))proposals.set(item.id,item);redraw()}
   work.src=app+"/__vcr_live.html#"+location.origin;work.hidden=false;
   setTimeout(()=>{if(!ready)$("notice").textContent="Live bridge unavailable. Check the dev server and reload."},8000);
-  setInterval(()=>post("/ping").catch(()=>$("status").textContent="Disconnected"),60000);
+  setInterval(()=>post("/ping").catch(()=>$("status").textContent="Disconnected"),30000);
 }catch(err){$("notice").textContent=err.message}
 </script></html>

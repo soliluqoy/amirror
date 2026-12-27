@@ -10,18 +10,32 @@ export interface TileDiffSummary {
   height: number;
 }
 
+export function readPngDimensions(buf: Buffer): { width: number; height: number } | null {
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  return null;
+}
+
+export function decodePng(buf: Buffer): PNG {
+  return PNG.sync.read(buf);
+}
+
 /**
- * Compares two PNG buffers using fixed-size tiles (default 64x64) so moving regions
- * (e.g., 1s clocks or CSS spinners) can be isolated from stable UI changes elsewhere.
+ * Compares two pre-decoded PNG objects using fixed-size tiles (default 64x64) so callers
+ * running a stability loop never decode the same frame twice.
  */
-export function comparePngTiles(
-  bufA: Buffer,
-  bufB: Buffer,
+export function compareDecodedPngTiles(
+  imgA: PNG,
+  imgB: PNG,
   tileSize = 64,
 ): TileDiffSummary {
-  const imgA = PNG.sync.read(bufA);
-  const imgB = PNG.sync.read(bufB);
-
   const width = Math.min(imgA.width, imgB.width);
   const height = Math.min(imgA.height, imgB.height);
   if (width === 0 || height === 0) {
@@ -39,26 +53,34 @@ export function comparePngTiles(
     };
   }
 
+  const totalTiles = Math.ceil(width / tileSize) * Math.ceil(height / tileSize);
+  if (Buffer.compare(imgA.data, imgB.data) === 0) {
+    return { totalTiles, changedTiles: [], changedPixelRatio: 0, width, height };
+  }
+
   const diffOut = new Uint8Array(width * height * 4);
   const diffPixels = pixelmatch(imgA.data, imgB.data, diffOut, width, height, {
     threshold: 0.12,
     includeAA: false,
   });
 
+  if (diffPixels === 0) {
+    return { totalTiles, changedTiles: [], changedPixelRatio: 0, width, height };
+  }
+
   const changedTiles: Rect[] = [];
-  let totalTiles = 0;
   for (let ty = 0; ty < height; ty += tileSize) {
     const th = Math.min(tileSize, height - ty);
     for (let tx = 0; tx < width; tx += tileSize) {
       const tw = Math.min(tileSize, width - tx);
-      totalTiles += 1;
       let tileChanged = 0;
-      for (let y = ty; y < ty + th; y++) {
+      for (let y = ty; y < ty + th && tileChanged < 4; y++) {
         for (let x = tx; x < tx + tw; x++) {
           const idx = (y * width + x) * 4;
           // pixelmatch marks differing pixels in red/yellow (non-zero alpha & red > 200 & low blue)
           if (diffOut[idx + 3] > 0 && diffOut[idx] > 200 && diffOut[idx + 2] < 100) {
             tileChanged += 1;
+            if (tileChanged >= 4) break;
           }
         }
       }
@@ -78,14 +100,46 @@ export function comparePngTiles(
 }
 
 /**
+ * Compares two PNG buffers using fixed-size tiles (default 64x64) so moving regions
+ * (e.g., 1s clocks or CSS spinners) can be isolated from stable UI changes elsewhere.
+ */
+export function comparePngTiles(
+  bufA: Buffer,
+  bufB: Buffer,
+  tileSize = 64,
+): TileDiffSummary {
+  if (bufA.equals(bufB)) {
+    const dims = readPngDimensions(bufA);
+    if (dims) {
+      const totalTiles =
+        dims.width > 0 && dims.height > 0
+          ? Math.ceil(dims.width / tileSize) * Math.ceil(dims.height / tileSize)
+          : 0;
+      return {
+        totalTiles,
+        changedTiles: [],
+        changedPixelRatio: 0,
+        width: dims.width,
+        height: dims.height,
+      };
+    }
+  }
+  const imgA = PNG.sync.read(bufA);
+  const imgB = PNG.sync.read(bufB);
+  return compareDecodedPngTiles(imgA, imgB, tileSize);
+}
+
+/**
  * Masks excluded rects directly in a PNG buffer BEFORE persistence and creates a redacted thumbnail.
+ * When no rects need masking, returns the original pngBuf without re-encoding.
  */
 export function redactPngAndMakeThumbnail(
   pngBuf: Buffer,
   redactRects: Rect[],
   scale = 1,
+  predecodedImg?: PNG,
 ): { redactedPng: Buffer; thumbnailPng: Buffer; rectsMasked: number } {
-  const img = PNG.sync.read(pngBuf);
+  const img = predecodedImg ?? PNG.sync.read(pngBuf);
   let rectsMasked = 0;
 
   for (const r of redactRects) {
@@ -107,7 +161,7 @@ export function redactPngAndMakeThumbnail(
     }
   }
 
-  const redactedPng = PNG.sync.write(img);
+  const redactedPng = rectsMasked > 0 ? PNG.sync.write(img) : pngBuf;
 
   // Downsample 4x for thumbnail from the ALREADY-REDACTED buffer (guarantees zero leak into thumbnails)
   const thumbW = Math.max(1, Math.floor(img.width / 4));

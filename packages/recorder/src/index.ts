@@ -13,8 +13,11 @@ import {
   snapshotWorkspaceToStore,
 } from "@vcr/store";
 import type { Page } from "playwright";
+import type { PNG } from "pngjs";
 import {
+  compareDecodedPngTiles,
   comparePngTiles,
+  decodePng,
   evaluatePrivacyExclusions,
   redactPngAndMakeThumbnail,
 } from "./imaging.js";
@@ -98,15 +101,27 @@ export async function captureStablePageCheckpoint(
   const warnings: string[] = [];
 
   // 1. Sample frames to verify stability & detect continuously moving tiles (e.g. clock/animation)
-  const samples: Buffer[] = [];
+  const selectorRules = rules.filter((r) => r.enabled && r.kind === "selector");
+  const excludedSelectors = selectorRules.map((r) => r.pattern);
   const movingTileKeys = new Map<string, { rect: Rect; count: number }>();
 
-  samples.push(await page.screenshot({ type: "png" }));
+  const beforeLayout = await extractPageDomSnapshot(page, excludedSelectors);
+  let lastBuf = await page.screenshot({ type: "png" });
+  let lastImg: PNG | null = null;
+
   for (let i = 1; i < maxSamples; i++) {
     await new Promise((r) => setTimeout(r, stabilityMs));
     const nextBuf = await page.screenshot({ type: "png" });
-    const tileDiff = comparePngTiles(samples[samples.length - 1], nextBuf, 64);
-    samples.push(nextBuf);
+    if (lastBuf.equals(nextBuf)) {
+      // Consecutive frames matched byte-for-byte without decoding!
+      lastBuf = nextBuf;
+      break;
+    }
+    const prevImg = lastImg ?? decodePng(lastBuf);
+    const nextImg = decodePng(nextBuf);
+    const tileDiff = compareDecodedPngTiles(prevImg, nextImg, 64);
+    lastBuf = nextBuf;
+    lastImg = nextImg;
 
     if (tileDiff.changedTiles.length === 0) {
       // Consecutive frames matched cleanly!
@@ -128,12 +143,7 @@ export async function captureStablePageCheckpoint(
     .filter((v) => v.count >= 2)
     .map((v) => v.rect);
 
-  // 2. Capture correlated DOM element map + verify layout consistency around screenshot
-  const selectorRules = rules.filter((r) => r.enabled && r.kind === "selector");
-  const excludedSelectors = selectorRules.map((r) => r.pattern);
-
-  const beforeLayout = await extractPageDomSnapshot(page, excludedSelectors);
-  const rawScreenshot = await page.screenshot({ type: "png" });
+  // 2. Correlate DOM element map with the already-stable screenshot (avoids an extra redundant screenshot)
   const afterLayout = await extractPageDomSnapshot(page, excludedSelectors);
 
   let layoutDrifted =
@@ -141,13 +151,15 @@ export async function captureStablePageCheckpoint(
     beforeLayout.scroll.y !== afterLayout.scroll.y ||
     Math.abs(beforeLayout.elements.length - afterLayout.elements.length) > 5;
 
-  let finalShot = rawScreenshot;
+  let finalShot = lastBuf;
+  let finalDecodedImg: PNG | undefined = lastImg ?? undefined;
   let finalLayout = afterLayout;
   if (layoutDrifted) {
     // One retry for transient mid-capture layout drift
     await new Promise((r) => setTimeout(r, 60));
     const retryBefore = await extractPageDomSnapshot(page, excludedSelectors);
     finalShot = await page.screenshot({ type: "png" });
+    finalDecodedImg = undefined;
     const retryAfter = await extractPageDomSnapshot(page, excludedSelectors);
     layoutDrifted =
       retryBefore.route !== retryAfter.route ||
@@ -213,6 +225,7 @@ export async function captureStablePageCheckpoint(
     finalShot,
     privacyEval.redactRects,
     finalLayout.deviceScaleFactor,
+    finalDecodedImg,
   );
 
   let stitchedScreenshotHash: string | undefined;
@@ -257,9 +270,19 @@ export async function captureStablePageCheckpoint(
   );
 
   const previous = options.skipIfUnchangedFrom;
-  if (previous?.screenshotHash && previous.elementMapHash === elementMapHash && previous.appId === options.appId && previous.evidence?.url === finalLayout.url &&
-      comparePngTiles(store.cas.getBuffer(previous.screenshotHash), redactedPng).changedPixelRatio === 0) {
-    return { checkpoint: previous, latencyMs: Date.now() - startMs };
+  if (
+    previous?.screenshotHash &&
+    previous.elementMapHash === elementMapHash &&
+    previous.appId === options.appId &&
+    previous.evidence?.url === finalLayout.url
+  ) {
+    const candidateShotHash = crypto.createHash("sha256").update(redactedPng).digest("hex");
+    if (
+      previous.screenshotHash === candidateShotHash ||
+      comparePngTiles(store.cas.getBuffer(previous.screenshotHash), redactedPng).changedPixelRatio === 0
+    ) {
+      return { checkpoint: previous, latencyMs: Date.now() - startMs };
+    }
   }
   const screenshotHash = store.putBlob(redactedPng, "frames");
   const thumbnailHash = store.putBlob(thumbnailPng, "frames");
@@ -302,7 +325,7 @@ export async function captureStablePageCheckpoint(
   return { checkpoint, latencyMs: Date.now() - startMs };
 }
 
-async function extractPageDomSnapshot(
+export async function extractPageDomSnapshot(
   page: Page,
   excludedSelectors: string[] = [],
 ): Promise<{
@@ -313,7 +336,9 @@ async function extractPageDomSnapshot(
   scroll: { x: number; y: number };
   elements: ElementNode[];
 }> {
-  return page.evaluate((exSelectors) => {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await page.evaluate((exSelectors) => {
     function isExcluded(el: Element | null): boolean {
       if (!el) return false;
       for (const sel of exSelectors) {
@@ -328,6 +353,23 @@ async function extractPageDomSnapshot(
 
     function safeText(el: Element | null, maxLen: number): string {
       if (!el || isExcluded(el)) return "";
+      if (exSelectors.length === 0) {
+        return (el.textContent || "").trim().replace(/\s+/g, " ").slice(0, maxLen);
+      }
+      let hasExcludedDescendant = false;
+      for (const sel of exSelectors) {
+        try {
+          if (el.querySelector(sel)) {
+            hasExcludedDescendant = true;
+            break;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (!hasExcludedDescendant) {
+        return (el.textContent || "").trim().replace(/\s+/g, " ").slice(0, maxLen);
+      }
       const clone = el.cloneNode(true) as Element;
       for (const sel of exSelectors) {
         try {
@@ -419,6 +461,17 @@ async function extractPageDomSnapshot(
       elements,
     };
   }, excludedSelectors);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt < 2 && /Execution context was destroyed|Cannot find context|navigation/i.test(msg)) {
+        await page.waitForLoadState("domcontentloaded").catch(() => {});
+        await new Promise((r) => setTimeout(r, 50));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error("Failed to extract DOM snapshot after navigation retries");
 }
 
 export interface QueuedCaptureJob {

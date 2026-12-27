@@ -67,17 +67,17 @@ export class ContentAddressedBlobStore {
     let fd: number | null = null;
     try {
       fd = fs.openSync(tempFile, "w");
-      fs.writeSync(fd, data, 0, data.length, 0);
+      let offset = 0;
+      while (offset < data.length) {
+        const written = fs.writeSync(fd, data, offset, data.length - offset, offset);
+        if (written <= 0) {
+          throw new Error(`Short write persisting CAS blob ${hash}`);
+        }
+        offset += written;
+      }
       fs.fsyncSync(fd);
       fs.closeSync(fd);
       fd = null;
-
-      // Verify digest before atomic publish
-      const readBack = fs.readFileSync(tempFile);
-      const verifyHash = crypto.createHash("sha256").update(readBack).digest("hex");
-      if (verifyHash !== hash) {
-        throw new Error(`Blob digest mismatch after write: expected ${hash}, got ${verifyHash}`);
-      }
 
       if (!fs.existsSync(targetPath)) {
         fs.renameSync(tempFile, targetPath);

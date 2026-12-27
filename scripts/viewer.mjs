@@ -1,7 +1,7 @@
 // Local history viewer with zero-touch live proxy, full-stack source review, and isolated preview.
 import {ask,normalizeProvider,providerLabel} from "./live-ask.mjs";
 import {reviewQueue} from "./source-edits.mjs";
-import {startShadowPreview} from "./shadow-preview.mjs";
+import {startShadowPreview,sweepStaleShadowDirs} from "./shadow-preview.mjs";
 import {startLiveProxy} from "./live-proxy.mjs";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -39,15 +39,28 @@ const pFlag=process.argv.indexOf("--provider");
 const provider=normalizeProvider(pFlag>=0?process.argv[pFlag+1]:undefined);
 const aiLabel=providerLabel(provider);
 const projectName=path.basename(workspacePath)||"Workspace";
-let asking=false;
+let asking=false,askController=null;
 const sourceEnabled=!!liveTarget && process.argv.includes("--source");
 const canTest=sourceEnabled && (process.argv.includes("--shadow-preview") || process.argv.includes("--postai-preview") || !process.argv.includes("--no-shadow"));
 const fullStack=sourceEnabled && (process.argv.includes("--fullstack") || canTest);
 const queue=sourceEnabled ? reviewQueue(workspacePath, {fullStack}) : null;
 let preview,building=false,liveProxy;
 function stopPreview(){preview?.close();preview=undefined}
+if(canTest)sweepStaleShadowDirs();
 const panelFile = new URL("../packages/panel-ui/dist/panel.html", import.meta.url);
+const liveUiFile = new URL("./live-ui.html", import.meta.url);
+const porcelainCssFile = new URL("./porcelain.css", import.meta.url);
 fs.accessSync(panelFile);
+const fileCache = new Map();
+function readCachedText(fileUrl) {
+  const key = fileUrl.href;
+  const stat = fs.statSync(fileUrl);
+  const hit = fileCache.get(key);
+  if (hit && hit.mtimeMs === stat.mtimeMs) return hit.content;
+  const content = fs.readFileSync(fileUrl, "utf8");
+  fileCache.set(key, { mtimeMs: stat.mtimeMs, content });
+  return content;
+}
 const key = () => randomBytes(32).toString("base64url");
 let launch = key();
 const session = key();
@@ -141,15 +154,15 @@ const server = http.createServer(async (req, res) => {
     return send(403);
   try {
     if (req.method === "GET" && req.url === "/") return send(200, live ?
-      fs.readFileSync(new URL("./live-ui.html",import.meta.url),"utf8")
-        .replace("/* porcelain */",fs.readFileSync(new URL("./porcelain.css",import.meta.url),"utf8"))
+      readCachedText(liveUiFile)
+        .replace("/* porcelain */",readCachedText(porcelainCssFile))
         .replace("__APP_ORIGIN__",live)
         .replace("__SOURCE_MODE__",String(!!queue))
         .replace("__TEST_MODE__",String(canTest))
         .replace("__FULLSTACK_MODE__",String(fullStack))
         .replaceAll("__PROVIDER_LABEL__",aiLabel)
         .replaceAll("__PROJECT_NAME__",projectName.replace(/[<>&"']/g,"")) : html, "text/html");
-    if (req.method === "GET" && req.url === "/panel") return send(200, fs.readFileSync(panelFile), "text/html");
+    if (req.method === "GET" && req.url === "/panel") return send(200, readCachedText(panelFile), "text/html");
     if (req.method !== "POST" || req.headers.origin !== origin ||
         req.headers["content-type"] !== "application/json") return send(403);
     if (req.url === "/start" && launch && req.headers.authorization === "Bearer " + launch) {
@@ -167,6 +180,10 @@ const server = http.createServer(async (req, res) => {
     const test=canTest && req.url==="/test";
     if(canTest && req.url==="/stop-test"){stopPreview();return send(200,"{}")}
     if(canTest && req.url==="/test-logs"){return send(200,JSON.stringify(preview?preview.getLogs():{api:[],backend:[]}))}
+    if(live && req.url==="/cancel-ask"){
+      if(askController){askController.abort();askController=null}
+      return send(200,JSON.stringify({cancelled:true}));
+    }
     const requestChange=live && req.url==="/ask";
     if (!historyRequest && req.url !== "/compare" && !requestChange && !decision && !test) return send(404);
     let body = "";
@@ -182,8 +199,10 @@ const server = http.createServer(async (req, res) => {
       if(building)return send(429);
       building=true;
       try{
-        const candidate=await startShadowPreview(workspacePath,queue.preview(ids.id),origin);
-        stopPreview();preview=candidate;
+        const previewFiles=queue.preview(ids.id);
+        stopPreview();
+        const candidate=await startShadowPreview(workspacePath,previewFiles,origin);
+        preview=candidate;
         return send(200,JSON.stringify({url:preview.url,adapter:preview.adapter,adapterLabel:preview.adapterLabel}));
       }catch(error){return send(422,JSON.stringify({error:error.message.slice(0,500)}))}
       finally{building=false}
@@ -196,12 +215,13 @@ const server = http.createServer(async (req, res) => {
     if(requestChange){
       if(asking)return send(429);
       asking=true;
+      askController=new AbortController();
       try {
         const files=queue?queue.snapshot():undefined;
-        const result=await ask(ids,files,{provider,fullStack});
+        const result=await ask(ids,files,{provider,fullStack,signal:askController.signal});
         return send(200,JSON.stringify(queue?queue.propose(files,ids,result):result));
       }catch(error){return send(422,JSON.stringify({error:error.message}))}
-      finally {asking=false}
+      finally {askController=null;asking=false}
     }
     const { beforeCheckpointId, afterCheckpointId } = ids ?? {};
     if (![beforeCheckpointId, afterCheckpointId].every(v => typeof v === "string" && /^[\w-]{1,128}$/.test(v)))
@@ -230,9 +250,10 @@ server.listen(0, "127.0.0.1", () => {
     }
   }
 });
-function shutdown(){stopPreview();liveProxy?.close();server.close()}
+function shutdown(){askController?.abort();stopPreview();liveProxy?.close();server.close()}
 process.on("SIGTERM",shutdown);
 process.on("SIGINT",shutdown);
+process.on("exit",()=>{try{stopPreview()}catch{}});
 setInterval(() => {
   if (Date.now() - lastUsed > (launch ? 15 : 120) * 60_000) shutdown();
 }, 60_000).unref();

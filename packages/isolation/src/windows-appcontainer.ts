@@ -6,6 +6,15 @@ import { promisify } from "node:util";
 import type { IsolationRunnerRequest, IsolationRunnerResult } from "@vcr/contracts";
 
 const execFileAsync = promisify(execFile);
+const MAX_OUTPUT_CHARS = 2 * 1024 * 1024;
+
+function appendBounded(current: string, chunk: Buffer): string {
+  if (current.length >= MAX_OUTPUT_CHARS) return current;
+  const text = chunk.toString("utf8");
+  const remaining = MAX_OUTPUT_CHARS - current.length;
+  if (text.length <= remaining) return current + text;
+  return current + text.slice(0, remaining) + "\n...[output truncated at 2MB]";
+}
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const NATIVE_DIR = path.resolve(__dirname, "..", "native");
 const CS_SOURCE = path.join(NATIVE_DIR, "VcrAppContainerRunner.cs");
@@ -74,8 +83,8 @@ export async function runInWindowsAppContainer(
     });
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
-    child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+    child.stdout.on("data", (d) => (stdout = appendBounded(stdout, d)));
+    child.stderr.on("data", (d) => (stderr = appendBounded(stderr, d)));
 
     child.on("close", (code) => {
       resolve({

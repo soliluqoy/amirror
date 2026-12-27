@@ -3,9 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AppRecord, CheckpointRecord, ElementNode, PrivacyRule } from "@vcr/contracts";
 import { DurableHistoryStore, type FileManifestEntry, type SnapshotManifest } from "@vcr/store";
-import { captureStablePageCheckpoint, RESPONSIVE_PRESETS } from "@vcr/recorder";
+import {
+  captureStablePageCheckpoint,
+  extractPageDomSnapshot,
+  RESPONSIVE_PRESETS,
+} from "@vcr/recorder";
 import { compareCheckpoints } from "@vcr/diff-engine";
-import { chromium, type Cookie } from "playwright";
+import { chromium, type Browser, type Cookie } from "playwright";
 import { discoverWorkspace, probeLiveDevUrl } from "./discovery.js";
 
 interface PersistedWorkspacePref {
@@ -63,17 +67,23 @@ const SKIP_DIRS = new Set([
 const SKIP_FILES =
   /(^|\/)(?:\.env(?:\.|$)|package-lock\.json$|pnpm-lock\.yaml$|yarn\.lock$|__vcr_live\.html$|.*\.(?:db|db-wal|db-shm|sqlite|sqlite3|pem|key|p12|pfx|jks)$)/i;
 
+const SENSITIVE_QUERY_PARAM =
+  /^(?:access_token|refresh_token|id_token|token|api_?key|secret|client_secret|password|passwd|pwd|auth|authorization|session|session_id|jwt|cookie|credential|private_key)$/i;
+
 export function localUrl(input: unknown): URL {
   const url = new URL(String(input));
   if (
-    url.protocol !== "http:" ||
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
     !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
     url.username ||
-    url.password ||
-    url.search ||
-    url.hash
+    url.password
   ) {
-    throw new Error("Use a local HTTP development URL without credentials, query or fragment.");
+    throw new Error("Use a local HTTP/HTTPS development URL without credentials.");
+  }
+  for (const paramName of url.searchParams.keys()) {
+    if (SENSITIVE_QUERY_PARAM.test(paramName)) {
+      throw new Error(`Refusing URL containing sensitive query parameter "${paramName}".`);
+    }
   }
   return url;
 }
@@ -91,8 +101,18 @@ function key(root: string) {
   return process.platform === "win32" ? root.toLowerCase() : root;
 }
 
-function collectSourceFiles(root: string): Map<string, { buf: Buffer; mtimeMs: number }> {
-  const files = new Map<string, { buf: Buffer; mtimeMs: number }>();
+interface CachedFileStat {
+  mtimeMs: number;
+  size: number;
+  hash: string;
+}
+
+function collectSourceFiles(
+  root: string,
+  prevCache?: Map<string, CachedFileStat>,
+  hasBlob?: (hash: string) => boolean,
+): Map<string, { buf?: Buffer; hash?: string; size: number; mtimeMs: number }> {
+  const files = new Map<string, { buf?: Buffer; hash?: string; size: number; mtimeMs: number }>();
   let totalBytes = 0;
   function walk(dir: string, relBase: string, depth: number) {
     if (depth > 5 || totalBytes > 8_000_000) return;
@@ -116,12 +136,24 @@ function collectSourceFiles(root: string): Map<string, { buf: Buffer; mtimeMs: n
       const full = path.join(dir, name);
       try {
         const stat = fs.lstatSync(full);
-        if (stat.size > 512_000 || stat.nlink !== 1 || fs.realpathSync(full) !== full) continue;
+        if (stat.isSymbolicLink() || stat.size > 512_000 || stat.nlink !== 1) continue;
+        const cached = prevCache?.get(rel);
+        if (
+          cached &&
+          cached.mtimeMs === stat.mtimeMs &&
+          cached.size === stat.size &&
+          (!hasBlob || hasBlob(cached.hash))
+        ) {
+          totalBytes += stat.size;
+          if (totalBytes > 8_000_000) return;
+          files.set(rel, { hash: cached.hash, size: stat.size, mtimeMs: stat.mtimeMs });
+          continue;
+        }
         const buf = fs.readFileSync(full);
         if (buf.includes(0)) continue;
         totalBytes += buf.length;
         if (totalBytes > 8_000_000) return;
-        files.set(rel, { buf, mtimeMs: stat.mtimeMs });
+        files.set(rel, { buf, size: buf.length, mtimeMs: stat.mtimeMs });
       } catch {
         // skip transient/unreadable files
       }
@@ -208,28 +240,52 @@ function computeFileDiff(file: string, oldText: string | null, newText: string |
   }
 
   const contextLines = 2;
-  const beforeCtx: DiffLine[] = [];
+  const fullOps: Array<{ kind: "context" | "add" | "del"; text: string; oldLine: number; newLine: number }> = [];
   for (let k = Math.max(0, prefix - contextLines); k < prefix; k++) {
-    beforeCtx.push({ kind: "context", text: a[k] });
+    fullOps.push({ kind: "context", text: a[k], oldLine: k + 1, newLine: k + 1 });
   }
-  const afterCtx: DiffLine[] = [];
-  for (let k = a.length - suffix; k < Math.min(a.length, a.length - suffix + contextLines); k++) {
-    afterCtx.push({ kind: "context", text: a[k] });
+  for (const op of ops) {
+    fullOps.push(op);
+  }
+  for (let k = 0; k < Math.min(contextLines, suffix); k++) {
+    const oldIdx = a.length - suffix + k;
+    const newIdx = b.length - suffix + k;
+    fullOps.push({ kind: "context", text: a[oldIdx], oldLine: oldIdx + 1, newLine: newIdx + 1 });
   }
 
-  const allLines: DiffLine[] = [
-    ...beforeCtx,
-    ...ops.map(({ kind, text }) => ({ kind, text })),
-    ...afterCtx,
-  ];
+  // Group changes into separate hunks with surrounding context instead of one giant truncated block
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (let idx = 0; idx < fullOps.length; idx++) {
+    if (fullOps[idx].kind === "context") continue;
+    const start = Math.max(0, idx - contextLines);
+    const end = Math.min(fullOps.length - 1, idx + contextLines);
+    const last = ranges.at(-1);
+    if (last && start <= last.end + 1) {
+      last.end = Math.max(last.end, end);
+    } else {
+      ranges.push({ start, end });
+    }
+  }
+
   const MAX_LINES = 140;
-  const shown = allLines.length > MAX_LINES ? (truncated = true, allLines.slice(0, MAX_LINES)) : allLines;
-  if (shown.length > 0) {
-    hunks.push({
-      oldStart: Math.max(1, prefix - beforeCtx.length + 1),
-      newStart: Math.max(1, prefix - beforeCtx.length + 1),
-      lines: shown,
-    });
+  let emitted = 0;
+  for (const range of ranges) {
+    if (emitted >= MAX_LINES) {
+      truncated = true;
+      break;
+    }
+    const sliceLen = range.end - range.start + 1;
+    const take = Math.min(sliceLen, MAX_LINES - emitted);
+    if (take < sliceLen) truncated = true;
+    const slice = fullOps.slice(range.start, range.start + take);
+    if (slice.length > 0) {
+      hunks.push({
+        oldStart: Math.max(1, slice[0].oldLine),
+        newStart: Math.max(1, slice[0].newLine),
+        lines: slice.map(({ kind, text }) => ({ kind, text })),
+      });
+      emitted += slice.length;
+    }
   }
   return { file, status, added, removed, hunks, ...(truncated ? { truncated: true } : {}) };
 }
@@ -244,10 +300,65 @@ export class DesktopReview {
   private redoStack = new Map<string, Array<{ manifestHash: string; label: string }>>();
   private lastUndoCheckpoint = new Map<string, string>();
   private persistedPrefs = new Map<string, PersistedWorkspacePref>();
+  private sourceStatCache = new Map<string, Map<string, CachedFileStat>>();
+  private browserInstance: Browser | null = null;
+  private browserLaunchPromise: Promise<Browser> | null = null;
+  private browserIdleTimer: NodeJS.Timeout | null = null;
+  private activeBrowserUsers = 0;
+  private static readonly BROWSER_IDLE_TTL_MS = 180_000;
 
   constructor(private dir: string) {
     this.store = new DurableHistoryStore(dir);
     this.loadPersistedPrefs();
+  }
+
+  private async acquireBrowser(): Promise<Browser> {
+    if (this.browserIdleTimer) {
+      clearTimeout(this.browserIdleTimer);
+      this.browserIdleTimer = null;
+    }
+    this.activeBrowserUsers += 1;
+    try {
+      if (this.browserInstance && this.browserInstance.isConnected()) {
+        return this.browserInstance;
+      }
+      if (!this.browserLaunchPromise) {
+        this.browserLaunchPromise = chromium
+          .launch({ timeout: 15000 })
+          .then((browser) => {
+            this.browserInstance = browser;
+            browser.on("disconnected", () => {
+              if (this.browserInstance === browser) {
+                this.browserInstance = null;
+              }
+            });
+            return browser;
+          })
+          .finally(() => {
+            this.browserLaunchPromise = null;
+          });
+      }
+      return await this.browserLaunchPromise;
+    } catch (err) {
+      this.activeBrowserUsers = Math.max(0, this.activeBrowserUsers - 1);
+      throw err;
+    }
+  }
+
+  private releaseBrowser(): void {
+    this.activeBrowserUsers = Math.max(0, this.activeBrowserUsers - 1);
+    if (this.activeBrowserUsers === 0 && this.browserInstance) {
+      if (this.browserIdleTimer) clearTimeout(this.browserIdleTimer);
+      this.browserIdleTimer = setTimeout(() => {
+        this.browserIdleTimer = null;
+        if (this.activeBrowserUsers === 0 && this.browserInstance) {
+          const b = this.browserInstance;
+          this.browserInstance = null;
+          void b.close().catch(() => {});
+        }
+      }, DesktopReview.BROWSER_IDLE_TTL_MS);
+      this.browserIdleTimer.unref();
+    }
   }
 
   private prefsFile(): string {
@@ -313,7 +424,9 @@ export class DesktopReview {
         if (
           !file ||
           !/\.(?:[cm]?[jt]sx?|html?|css|scss|less|vue|svelte|svg|png|jpe?g|webp|astro)$/i.test(file) ||
-          /(^|[\\/])(?:node_modules|\.git|\.next|coverage|\.cache)([\\/]|$)/.test(file)
+          /(^|[\\/])(?:node_modules|\.git|\.next|\.nuxt|\.svelte-kit|\.wrangler|dist|build|out|coverage|\.cache)([\\/]|$)/.test(
+            file,
+          )
         )
           return;
         clearTimeout(monitor.timer);
@@ -347,7 +460,19 @@ export class DesktopReview {
 
   async close() {
     for (const root of this.monitors.keys()) this.unwatch(root);
+    if (this.browserIdleTimer) {
+      clearTimeout(this.browserIdleTimer);
+      this.browserIdleTimer = null;
+    }
     await Promise.allSettled(this.jobs);
+    if (this.browserLaunchPromise) {
+      await this.browserLaunchPromise.catch(() => {});
+    }
+    if (this.browserInstance) {
+      const b = this.browserInstance;
+      this.browserInstance = null;
+      await b.close().catch(() => {});
+    }
     this.store.close();
   }
 
@@ -392,19 +517,26 @@ export class DesktopReview {
   }
 
   private saveSourceSnapshot(root: string): string {
-    const collected = collectSourceFiles(root);
-    const entries: FileManifestEntry[] = [];
-    for (const [relPath, { buf, mtimeMs }] of collected) {
-      const hash = this.store.putBlob(buf, "source");
-      entries.push({ relPath, hash, size: buf.length, mtimeMs });
-    }
-    const manifest: SnapshotManifest = {
-      kind: "source",
-      entries: entries.sort((a, b) => a.relPath.localeCompare(b.relPath)),
-      skippedFiles: [],
-      createdAt: new Date().toISOString(),
-    };
-    return this.store.putManifest(manifest);
+    const k = key(root);
+    const prevCache = this.sourceStatCache.get(k);
+    const collected = collectSourceFiles(root, prevCache, (h) => this.store.cas.has(h));
+    const nextCache = new Map<string, CachedFileStat>();
+    return this.store.runInTransaction(() => {
+      const entries: FileManifestEntry[] = [];
+      for (const [relPath, item] of collected) {
+        const hash = item.hash ?? this.store.putBlob(item.buf!, "source");
+        entries.push({ relPath, hash, size: item.size, mtimeMs: item.mtimeMs });
+        nextCache.set(relPath, { mtimeMs: item.mtimeMs, size: item.size, hash });
+      }
+      this.sourceStatCache.set(k, nextCache);
+      const manifest: SnapshotManifest = {
+        kind: "source",
+        entries: entries.sort((a, b) => a.relPath.localeCompare(b.relPath)),
+        skippedFiles: [],
+        createdAt: new Date().toISOString(),
+      };
+      return this.store.putManifest(manifest);
+    });
   }
 
   private loadManifestMap(hash?: string): Map<string, FileManifestEntry> | null {
@@ -430,9 +562,28 @@ export class DesktopReview {
       }
     >();
 
+    // Single batch load instead of N+1 per-project queries + full checkpoint hydration
+    const allApps = this.store.listApps();
+    const appsByProject = new Map<string, AppRecord[]>();
+    for (const app of allApps) {
+      let arr = appsByProject.get(app.projectId);
+      if (!arr) {
+        arr = [];
+        appsByProject.set(app.projectId, arr);
+      }
+      arr.push(app);
+    }
+
+    const statsByProjectApp = new Map<
+      string,
+      { checkpointCount: number; latestTimestamp: string; latestUrl?: string }
+    >();
+    for (const st of this.store.getProjectCheckpointStats()) {
+      statsByProjectApp.set(`${st.projectId}\0${st.appId}`, st);
+    }
+
     for (const project of this.store.listProjects()) {
-      const apps = this.store.listApps(project.projectId);
-      const checkpoints = this.store.listCheckpoints(project.projectId);
+      const apps = appsByProject.get(project.projectId) ?? [];
       for (const rawPath of project.workspacePaths ?? []) {
         let resolved: string;
         try {
@@ -450,18 +601,27 @@ export class DesktopReview {
             return key(a.rootDir) === k;
           }
         });
-        const appIds = new Set(matchingApps.map((a) => a.appId));
-        const cpList = checkpoints.filter((cp) => appIds.has(cp.appId));
-        const latestCp = cpList.at(-1);
-        const updatedAt = latestCp?.timestamp || project.updatedAt;
-        const devUrl = monitor?.url || latestCp?.evidence?.url || matchingApps.at(-1)?.devUrl;
+        let checkpointCount = 0;
+        let latestTimestamp = "";
+        let latestUrl: string | undefined;
+        for (const app of matchingApps) {
+          const st = statsByProjectApp.get(`${project.projectId}\0${app.appId}`);
+          if (!st) continue;
+          checkpointCount += st.checkpointCount;
+          if (!latestTimestamp || st.latestTimestamp > latestTimestamp) {
+            latestTimestamp = st.latestTimestamp;
+            if (st.latestUrl) latestUrl = st.latestUrl;
+          }
+        }
+        const updatedAt = latestTimestamp || project.updatedAt;
+        const devUrl = monitor?.url || latestUrl || matchingApps.at(-1)?.devUrl;
         const existing = byKey.get(k);
         if (!existing || updatedAt > existing.updatedAt || (monitor && !existing.monitoring)) {
           byKey.set(k, {
             workspacePath: resolved,
             name: path.basename(resolved) || project.displayName,
             devUrl,
-            checkpointCount: cpList.length,
+            checkpointCount,
             monitoring: !!monitor,
             updatedAt,
           });
@@ -854,9 +1014,10 @@ export class DesktopReview {
           /^[\w-]+$/.test(e.cookie),
       );
     const cookieKey = JSON.stringify([appId, session?.cookie]);
-    const browser = await chromium.launch({ timeout: 15000 });
+    const browser = await this.acquireBrowser();
+    let context: Awaited<ReturnType<Browser["newContext"]>> | null = null;
     try {
-      const context = await browser.newContext({
+      context = await browser.newContext({
         viewport: { width: preset.width, height: preset.height },
         serviceWorkers: "block",
         acceptDownloads: false,
@@ -953,7 +1114,8 @@ export class DesktopReview {
       });
       return result.checkpoint;
     } finally {
-      await browser.close();
+      if (context) await context.close().catch(() => {});
+      this.releaseBrowser();
     }
   }
 
@@ -1072,252 +1234,245 @@ export class DesktopReview {
       semanticChangeCount?: number;
     }> = [];
 
-    const browser = await chromium.launch({ timeout: 15000 });
+    const browser = await this.acquireBrowser();
     try {
-      for (const preset of presets) {
-        const consoleErrors: string[] = [];
-        const networkErrors: Array<{ status: number; url: string; method: string }> = [];
-        const context = await browser.newContext({
-          viewport: { width: preset.width, height: preset.height },
-          serviceWorkers: "block",
-          acceptDownloads: false,
-        });
-        await context.route("**/*", async (route) => {
-          const request = route.request();
-          if (new URL(request.url()).origin !== url.origin || !["GET", "HEAD"].includes(request.method())) {
-            return route.abort();
-          }
+      const perViewportResults = await Promise.all(
+        presets.map(async (preset) => {
+          const issues: typeof allIssues = [];
+          const consoleErrors: string[] = [];
+          const networkErrors: Array<{ status: number; url: string; method: string }> = [];
+          const context = await browser.newContext({
+            viewport: { width: preset.width, height: preset.height },
+            serviceWorkers: "block",
+            acceptDownloads: false,
+          });
           try {
-            const response = await route.fetch({ maxRedirects: 0, timeout: 10000 });
-            if (response.status() >= 400) {
-              networkErrors.push({
-                status: response.status(),
-                url: new URL(request.url()).pathname,
-                method: request.method(),
+            await context.route("**/*", async (route) => {
+              const request = route.request();
+              if (new URL(request.url()).origin !== url.origin || !["GET", "HEAD"].includes(request.method())) {
+                return route.abort();
+              }
+              try {
+                const response = await route.fetch({ maxRedirects: 0, timeout: 10000 });
+                if (response.status() >= 400) {
+                  networkErrors.push({
+                    status: response.status(),
+                    url: new URL(request.url()).pathname,
+                    method: request.method(),
+                  });
+                }
+                await route.fulfill({ response });
+              } catch {
+                await route.abort().catch(() => {});
+              }
+            });
+            await context.routeWebSocket("**/*", (socket) => socket.close());
+            const page = await context.newPage();
+            page.setDefaultTimeout(12000);
+            page.on("console", (msg) => {
+              if (msg.type() === "error") consoleErrors.push(msg.text().slice(0, 240));
+            });
+            page.on("pageerror", (err) => {
+              consoleErrors.push(String(err?.message || err).slice(0, 240));
+            });
+
+            const response = await page.goto(url.href, { waitUntil: "load" });
+            const httpStatus = response?.status() ?? 0;
+            await page.waitForLoadState("networkidle", { timeout: 3500 }).catch(() => {});
+
+            if (httpStatus === 0 || httpStatus >= 400) {
+              issues.push({
+                viewport: preset.name,
+                severity: "error",
+                category: "network",
+                message: `Main document returned HTTP ${httpStatus || "unreachable"} at ${url.pathname}`,
               });
             }
-            await route.fulfill({ response });
-          } catch {
-            await route.abort().catch(() => {});
-          }
-        });
-        await context.routeWebSocket("**/*", (socket) => socket.close());
-        const page = await context.newPage();
-        page.setDefaultTimeout(12000);
-        page.on("console", (msg) => {
-          if (msg.type() === "error") consoleErrors.push(msg.text().slice(0, 240));
-        });
-        page.on("pageerror", (err) => {
-          consoleErrors.push(String(err?.message || err).slice(0, 240));
-        });
-
-        const response = await page.goto(url.href, { waitUntil: "load" });
-        const httpStatus = response?.status() ?? 0;
-        await page.waitForLoadState("networkidle", { timeout: 3500 }).catch(() => {});
-
-        if (httpStatus === 0 || httpStatus >= 400) {
-          allIssues.push({
-            viewport: preset.name,
-            severity: "error",
-            category: "network",
-            message: `Main document returned HTTP ${httpStatus || "unreachable"} at ${url.pathname}`,
-          });
-        }
-        for (const errText of consoleErrors.slice(0, 10)) {
-          allIssues.push({
-            viewport: preset.name,
-            severity: "error",
-            category: "console",
-            message: errText,
-          });
-        }
-        for (const netErr of networkErrors.slice(0, 10)) {
-          allIssues.push({
-            viewport: preset.name,
-            severity: "error",
-            category: "network",
-            message: `${netErr.method} ${netErr.url} returned HTTP ${netErr.status}`,
-          });
-        }
-
-        const domAudit = (await page.evaluate(() => {
-          const doc = (globalThis as any).document;
-          const getCS = (globalThis as any).getComputedStyle;
-          const docEl = doc.documentElement;
-          const overflowPx = Math.max(0, Math.round(docEl.scrollWidth - docEl.clientWidth));
-          let overflowSelector: string | undefined;
-          if (overflowPx > 2) {
-            let maxRight = docEl.clientWidth;
-            for (const el of Array.from<any>(doc.querySelectorAll("body *")).slice(0, 400)) {
-              const r = el.getBoundingClientRect();
-              if (r.right > maxRight + 1 && r.width > 0 && r.height > 0) {
-                maxRight = r.right;
-                overflowSelector = el.id
-                  ? `#${el.id}`
-                  : `${String(el.tagName).toLowerCase()}${el.className && typeof el.className === "string" ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".") : ""}`;
-              }
+            for (const errText of consoleErrors.slice(0, 10)) {
+              issues.push({
+                viewport: preset.name,
+                severity: "error",
+                category: "console",
+                message: errText,
+              });
             }
-          }
-
-          const brokenImages: string[] = [];
-          for (const img of Array.from<any>(doc.querySelectorAll("img"))) {
-            const r = img.getBoundingClientRect();
-            if (r.width === 0 && r.height === 0 && getCS(img).display === "none") continue;
-            if (img.complete && img.naturalWidth === 0) {
-              brokenImages.push(img.getAttribute("src")?.slice(0, 100) || "img");
+            for (const netErr of networkErrors.slice(0, 10)) {
+              issues.push({
+                viewport: preset.name,
+                severity: "error",
+                category: "network",
+                message: `${netErr.method} ${netErr.url} returned HTTP ${netErr.status}`,
+              });
             }
-          }
 
-          const emptyControls: string[] = [];
-          for (const ctrl of Array.from<any>(doc.querySelectorAll("button, a[href]")).slice(0, 200)) {
-            const style = getCS(ctrl);
-            if (style.display === "none" || style.visibility === "hidden") continue;
-            const r = ctrl.getBoundingClientRect();
-            if (r.width === 0 || r.height === 0) continue;
-            const label = String(
-              ctrl.innerText ||
-              ctrl.getAttribute("aria-label") ||
-              ctrl.getAttribute("title") ||
-              ""
-            ).trim();
-            const hasGraphic = !!ctrl.querySelector("svg, img, canvas");
-            if (!label && !hasGraphic) {
-              emptyControls.push(ctrl.id ? `#${ctrl.id}` : String(ctrl.tagName).toLowerCase());
-            }
-          }
-
-          const bodyTextLen = String(doc.body?.innerText || "").trim().length;
-          const visualCount = doc.querySelectorAll("img, svg, canvas, video, iframe, button, input").length;
-          return {
-            overflowPx,
-            overflowSelector,
-            brokenImages: brokenImages.slice(0, 10),
-            emptyControls: emptyControls.slice(0, 10),
-            isBlank: bodyTextLen === 0 && visualCount === 0,
-          };
-        })) as {
-          overflowPx: number;
-          overflowSelector?: string;
-          brokenImages: string[];
-          emptyControls: string[];
-          isBlank: boolean;
-        };
-
-        if (domAudit.isBlank) {
-          allIssues.push({
-            viewport: preset.name,
-            severity: "error",
-            category: "blank_render",
-            message: "Page rendered completely blank (no visible text or visual elements).",
-          });
-        }
-        if (domAudit.overflowPx > 2) {
-          allIssues.push({
-            viewport: preset.name,
-            severity: "warning",
-            category: "overflow",
-            message: `Horizontal overflow of ${domAudit.overflowPx}px detected at ${preset.width}px width.`,
-            selector: domAudit.overflowSelector,
-          });
-        }
-        for (const src of domAudit.brokenImages) {
-          allIssues.push({
-            viewport: preset.name,
-            severity: "error",
-            category: "broken_media",
-            message: `Broken image (naturalWidth=0): ${src}`,
-          });
-        }
-        for (const sel of domAudit.emptyControls) {
-          allIssues.push({
-            viewport: preset.name,
-            severity: "warning",
-            category: "a11y",
-            message: `Visible interactive control missing accessible label or icon.`,
-            selector: sel,
-          });
-        }
-
-        let pixelDiffRatio: number | undefined;
-        let layoutShiftCount: number | undefined;
-        let semanticChangeCount: number | undefined;
-
-        if (compareToBaseline) {
-          const baselineCp = [...history]
-            .reverse()
-            .find(
-              (c) =>
-                c.screenshotHash &&
-                c.evidence?.viewport.width === preset.width &&
-                c.evidence?.viewport.height === preset.height,
-            );
-          if (baselineCp && baselineCp.screenshotHash && baselineCp.elementMapHash) {
-            const shot = await page.screenshot({ type: "png" });
-            const liveElements = await page.evaluate(() => {
+            const domAudit = (await page.evaluate(() => {
               const doc = (globalThis as any).document;
-              const nodes: Array<Record<string, unknown>> = [];
-              let idx = 0;
-              for (const el of Array.from<any>(doc.querySelectorAll("h1,h2,h3,button,a,input,section,main,header,footer,[data-testid],[id]")).slice(0, 180)) {
-                const r = el.getBoundingClientRect();
-                if (r.width <= 0 || r.height <= 0) continue;
-                nodes.push({
-                  nodeId: `live_${idx++}`,
-                  tag: String(el.tagName).toLowerCase(),
-                  testId: el.getAttribute("data-testid") || undefined,
-                  domId: el.id || undefined,
-                  role: el.getAttribute("role") || undefined,
-                  ariaLabel: el.getAttribute("aria-label") || undefined,
-                  textSnippet: String(el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 80),
-                  ancestorPath: [],
-                  selector: el.id ? `#${el.id}` : String(el.tagName).toLowerCase(),
-                  bounds: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
-                });
+              const getCS = (globalThis as any).getComputedStyle;
+              const docEl = doc.documentElement;
+              const overflowPx = Math.max(0, Math.round(docEl.scrollWidth - docEl.clientWidth));
+              let overflowSelector: string | undefined;
+              if (overflowPx > 2) {
+                let maxRight = docEl.clientWidth;
+                for (const el of Array.from<any>(doc.querySelectorAll("body *")).slice(0, 400)) {
+                  const r = el.getBoundingClientRect();
+                  if (r.right > maxRight + 1 && r.width > 0 && r.height > 0) {
+                    maxRight = r.right;
+                    overflowSelector = el.id
+                      ? `#${el.id}`
+                      : `${String(el.tagName).toLowerCase()}${el.className && typeof el.className === "string" ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".") : ""}`;
+                  }
+                }
               }
-              return nodes;
-            });
-            const baselinePng = this.store.cas.getBuffer(baselineCp.screenshotHash);
-            const baselineEls = this.store.cas.getJson<{ elements: ElementNode[] }>(baselineCp.elementMapHash).elements;
-            const { diff } = await compareCheckpoints({
-              projectId: baselineCp.projectId,
-              beforeCheckpointId: baselineCp.checkpointId,
-              afterCheckpointId: "live_verify",
-              route: url.pathname,
-              viewportLabel: `${preset.width}x${preset.height}`,
-              beforePng: baselinePng,
-              afterPng: shot,
-              beforeElements: baselineEls,
-              afterElements: liveElements as unknown as ElementNode[],
-            });
-            pixelDiffRatio = diff.pixelDiffRatio;
-            layoutShiftCount = diff.changes.filter((c) => c.kind === "moved").length;
-            semanticChangeCount = diff.changes.length;
-            if (layoutShiftCount >= 5) {
-              allIssues.push({
+
+              const brokenImages: string[] = [];
+              for (const img of Array.from<any>(doc.querySelectorAll("img"))) {
+                const r = img.getBoundingClientRect();
+                if (r.width === 0 && r.height === 0 && getCS(img).display === "none") continue;
+                if (img.complete && img.naturalWidth === 0) {
+                  brokenImages.push(img.getAttribute("src")?.slice(0, 100) || "img");
+                }
+              }
+
+              const emptyControls: string[] = [];
+              for (const ctrl of Array.from<any>(doc.querySelectorAll("button, a[href]")).slice(0, 200)) {
+                const style = getCS(ctrl);
+                if (style.display === "none" || style.visibility === "hidden") continue;
+                const r = ctrl.getBoundingClientRect();
+                if (r.width === 0 || r.height === 0) continue;
+                const label = String(
+                  ctrl.innerText ||
+                  ctrl.getAttribute("aria-label") ||
+                  ctrl.getAttribute("title") ||
+                  ""
+                ).trim();
+                const hasGraphic = !!ctrl.querySelector("svg, img, canvas");
+                if (!label && !hasGraphic) {
+                  emptyControls.push(ctrl.id ? `#${ctrl.id}` : String(ctrl.tagName).toLowerCase());
+                }
+              }
+
+              const bodyTextLen = String(doc.body?.innerText || "").trim().length;
+              const visualCount = doc.querySelectorAll("img, svg, canvas, video, iframe, button, input").length;
+              return {
+                overflowPx,
+                overflowSelector,
+                brokenImages: brokenImages.slice(0, 10),
+                emptyControls: emptyControls.slice(0, 10),
+                isBlank: bodyTextLen === 0 && visualCount === 0,
+              };
+            })) as {
+              overflowPx: number;
+              overflowSelector?: string;
+              brokenImages: string[];
+              emptyControls: string[];
+              isBlank: boolean;
+            };
+
+            if (domAudit.isBlank) {
+              issues.push({
+                viewport: preset.name,
+                severity: "error",
+                category: "blank_render",
+                message: "Page rendered completely blank (no visible text or visual elements).",
+              });
+            }
+            if (domAudit.overflowPx > 2) {
+              issues.push({
                 viewport: preset.name,
                 severity: "warning",
-                category: "layout_shift",
-                message: `${layoutShiftCount} elements shifted position compared to baseline #${baselineCp.seq}.`,
+                category: "overflow",
+                message: `Horizontal overflow of ${domAudit.overflowPx}px detected at ${preset.width}px width.`,
+                selector: domAudit.overflowSelector,
               });
             }
-          }
-        }
+            for (const src of domAudit.brokenImages) {
+              issues.push({
+                viewport: preset.name,
+                severity: "error",
+                category: "broken_media",
+                message: `Broken image (naturalWidth=0): ${src}`,
+              });
+            }
+            for (const sel of domAudit.emptyControls) {
+              issues.push({
+                viewport: preset.name,
+                severity: "warning",
+                category: "a11y",
+                message: `Visible interactive control missing accessible label or icon.`,
+                selector: sel,
+              });
+            }
 
-        viewportReports.push({
-          viewport: preset.name,
-          width: preset.width,
-          height: preset.height,
-          httpStatus,
-          consoleErrorCount: consoleErrors.length,
-          networkErrorCount: networkErrors.length,
-          horizontalOverflowPx: domAudit.overflowPx,
-          brokenImageCount: domAudit.brokenImages.length,
-          emptyControlCount: domAudit.emptyControls.length,
-          ...(pixelDiffRatio !== undefined ? { pixelDiffRatio, layoutShiftCount, semanticChangeCount } : {}),
-        });
-        await context.close();
+            let pixelDiffRatio: number | undefined;
+            let layoutShiftCount: number | undefined;
+            let semanticChangeCount: number | undefined;
+
+            if (compareToBaseline) {
+              const baselineCp = [...history]
+                .reverse()
+                .find(
+                  (c) =>
+                    c.screenshotHash &&
+                    c.evidence?.viewport.width === preset.width &&
+                    c.evidence?.viewport.height === preset.height,
+                );
+              if (baselineCp && baselineCp.screenshotHash && baselineCp.elementMapHash) {
+                const shot = await page.screenshot({ type: "png" });
+                const liveDom = await extractPageDomSnapshot(page, ['input[type="password"]', "[data-vcr-private]"]);
+                const baselinePng = this.store.cas.getBuffer(baselineCp.screenshotHash);
+                const baselineEls = this.store.cas.getJson<{ elements: ElementNode[] }>(baselineCp.elementMapHash).elements;
+                const { diff } = await compareCheckpoints({
+                  projectId: baselineCp.projectId,
+                  beforeCheckpointId: baselineCp.checkpointId,
+                  afterCheckpointId: "live_verify",
+                  route: url.pathname,
+                  viewportLabel: `${preset.width}x${preset.height}`,
+                  beforePng: baselinePng,
+                  afterPng: shot,
+                  beforeElements: baselineEls,
+                  afterElements: liveDom.elements,
+                });
+                pixelDiffRatio = diff.pixelDiffRatio;
+                layoutShiftCount = diff.changes.filter((c) => c.kind === "moved").length;
+                semanticChangeCount = diff.changes.length;
+                if (layoutShiftCount >= 5) {
+                  issues.push({
+                    viewport: preset.name,
+                    severity: "warning",
+                    category: "layout_shift",
+                    message: `${layoutShiftCount} elements shifted position compared to baseline #${baselineCp.seq}.`,
+                  });
+                }
+              }
+            }
+
+            return {
+              issues,
+              report: {
+                viewport: preset.name,
+                width: preset.width,
+                height: preset.height,
+                httpStatus,
+                consoleErrorCount: consoleErrors.length,
+                networkErrorCount: networkErrors.length,
+                horizontalOverflowPx: domAudit.overflowPx,
+                brokenImageCount: domAudit.brokenImages.length,
+                emptyControlCount: domAudit.emptyControls.length,
+                ...(pixelDiffRatio !== undefined ? { pixelDiffRatio, layoutShiftCount, semanticChangeCount } : {}),
+              },
+            };
+          } finally {
+            await context.close().catch(() => {});
+          }
+        }),
+      );
+
+      for (const item of perViewportResults) {
+        allIssues.push(...item.issues);
+        viewportReports.push(item.report);
       }
     } finally {
-      await browser.close();
+      this.releaseBrowser();
     }
 
     const errorCount = allIssues.filter((i) => i.severity === "error").length;

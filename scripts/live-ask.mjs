@@ -1,10 +1,24 @@
-import {spawn} from "node:child_process";
+import {execFileSync,spawn} from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import {editSchema,isBackendFile} from "./source-edits.mjs";
 
 const BACKEND_HINTS=/\b(?:api|backend|server|endpoint|route|database|sqlite|sql|query|sort|filter|limit|validation|session|post|vote|save|answer|comment|audit|status|json|response|payload|field)\b/i;
+const STOP_WORDS=new Set(["the","and","for","add","set","with","that","this","change","from","only","when","make","button","div","span","class"]);
+
+function killChildTree(child){
+  if(!child||!child.pid||child.exitCode!==null)return;
+  try{
+    if(process.platform==="win32"){
+      execFileSync("taskkill",["/PID",String(child.pid),"/T","/F"],{stdio:"ignore",windowsHide:true,timeout:3000});
+    }else{
+      child.kill("SIGTERM");
+    }
+  }catch{
+    try{child.kill("SIGKILL")}catch{}
+  }
+}
 
 function excerpts(files,input,fullStack=false){
   const targets=Array.isArray(input.targets)&&input.targets.length?input.targets:[input];
@@ -27,7 +41,7 @@ function excerpts(files,input,fullStack=false){
   }
 
   const allText=selectorParts.join(" ")+" "+textLowers.join(" ")+" "+input.request+" "+input.route+" "+hintComps.join(" ")+" "+stackWords.join(" ");
-  const terms=new Set(allText.toLowerCase().match(/[a-z][a-z0-9_-]{2,}/g));
+  const terms=new Set((allText.toLowerCase().match(/[a-z][a-z0-9_-]{2,}/g)||[]).filter(w=>!STOP_WORDS.has(w)));
   const selectorCombined=selectorParts.join(" ");
   const textCombined=textLowers.join(" ");
   const wantsBackend=fullStack && BACKEND_HINTS.test(input.request);
@@ -37,17 +51,16 @@ function excerpts(files,input,fullStack=false){
     const backend=isBackendFile(file);
     const fileLower=file.toLowerCase();
     const matchedHints=hintFiles.filter(h=>h.file===fileLower || h.file.endsWith("/"+fileLower) || fileLower.endsWith("/"+h.file));
-    for(let i=0;i<lines.length;i+=55){
-      const code=lines.slice(i,i+66).join("\n"),lower=code.toLowerCase();
+    for(let i=0;i<lines.length;i+=60){
+      const code=lines.slice(i,i+60).join("\n"),lower=code.toLowerCase();
       let score=0;
       for(const mh of matchedHints){
         score+=25;
-        if(mh.line>0 && mh.line>=i-15 && mh.line<=i+80)score+=50;
+        if(mh.line>0 && mh.line>=i-15 && mh.line<=i+75)score+=50;
       }
       for(const comp of hintComps)if(comp && lower.includes(comp))score+=15;
       for(const tl of textLowers)if(lower.includes(tl))score+=12;
       for(const word of terms){
-        if(["the","and","for","add","set","with","that","this","change","from","only","when","make","button","div","span","class"].includes(word))continue;
         if(lower.includes(word))score+=selectorCombined.includes(word)?5:textCombined.includes(word)?4:1;
         if(fileLower.startsWith(word+"."))score+=2;
       }
@@ -82,22 +95,34 @@ export function providerLabel(provider){
   return process.env.VCR_HOST==="antigravity"?"Antigravity":"AI";
 }
 
-async function runAgy(dir,prompt){
+async function runAgy(dir,prompt,signal){
+  if(signal?.aborted)throw Error("Request cancelled.");
   const bin=process.platform==="win32"?"agy.exe":"agy";
   const payload=JSON.stringify({event:"user",message:{content:prompt}})+"\n";
   const stdout=await new Promise((resolve,reject)=>{
-    let out="",err="";
+    let out="",err="",settled=false;
     const child=spawn(bin,[
       "--disable-slash-commands","--sandbox",
       "--input-format","stream-json","--output-format","stream-json",
       "--json-schema","schema.json","--print-timeout","100s","--effort","medium"
     ],{cwd:dir,windowsHide:true,stdio:["pipe","pipe","pipe"],timeout:110000});
+    const finish=(fn,val)=>{
+      if(settled)return;
+      settled=true;
+      signal?.removeEventListener("abort",onAbort);
+      fn(val);
+    };
+    const onAbort=()=>{
+      killChildTree(child);
+      finish(reject,Error("Request cancelled."));
+    };
+    signal?.addEventListener("abort",onAbort,{once:true});
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data",d=>{if(out.length<2_000_000)out+=d});
     child.stderr.on("data",d=>{if(err.length<20_000)err+=d});
-    child.on("error",()=>reject(Error("Antigravity CLI (agy) unavailable.")));
-    child.on("close",code=>code===0?resolve(out):reject(Error(err.trim()||"Antigravity could not respond. Check `agy login` and try again.")));
+    child.on("error",()=>finish(reject,Error("Antigravity CLI (agy) unavailable.")));
+    child.on("close",code=>code===0?finish(resolve,out):finish(reject,Error(err.trim()||"Antigravity could not respond. Check `agy login` and try again.")));
     child.stdin.on("error",()=>{});
     child.stdin.end(payload);
   });
@@ -116,14 +141,29 @@ async function runAgy(dir,prompt){
   throw Error("Antigravity did not return structured JSON output.");
 }
 
-async function runCodex(dir,prompt){
+async function runCodex(dir,prompt,signal){
+  if(signal?.aborted)throw Error("Request cancelled.");
   const bin=process.platform==="win32"?"codex.exe":"codex";
   await new Promise((resolve,reject)=>{
+    let err="",settled=false;
     const child=spawn(bin,["exec","--ephemeral","--ignore-user-config","--skip-git-repo-check",
       "--sandbox","read-only","--web-search","disabled","--output-schema","schema.json","-o","result.json","-"],
-      {cwd:dir,windowsHide:true,stdio:["pipe","ignore","ignore"],timeout:100000});
-    child.on("error",()=>reject(Error("Codex CLI unavailable.")));
-    child.on("close",code=>code===0?resolve():reject(Error("Codex could not respond. Check CLI sign-in or usage limits and try again.")));
+      {cwd:dir,windowsHide:true,stdio:["pipe","ignore","pipe"],timeout:100000});
+    const finish=(fn,val)=>{
+      if(settled)return;
+      settled=true;
+      signal?.removeEventListener("abort",onAbort);
+      fn(val);
+    };
+    const onAbort=()=>{
+      killChildTree(child);
+      finish(reject,Error("Request cancelled."));
+    };
+    signal?.addEventListener("abort",onAbort,{once:true});
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data",d=>{if(err.length<20_000)err+=d});
+    child.on("error",()=>finish(reject,Error("Codex CLI unavailable.")));
+    child.on("close",code=>code===0?finish(resolve):finish(reject,Error(err.trim().slice(0,400)||"Codex could not respond. Check CLI sign-in or usage limits and try again.")));
     child.stdin.on("error",()=>{});child.stdin.end(prompt);
   });
   return JSON.parse(await fs.readFile(path.join(dir,"result.json"),"utf8"));
@@ -179,11 +219,15 @@ export async function ask(input,files,options={}){
       :process.env.VCR_HOST==="codex"?["codex","agy"]:["agy","codex"];
     let result,used,lastError;
     for(const candidate of order){
+      if(options.signal?.aborted)throw Error("Request cancelled.");
       try{
-        result=candidate==="agy"?await runAgy(dir,prompt):await runCodex(dir,prompt);
+        result=candidate==="agy"?await runAgy(dir,prompt,options.signal):await runCodex(dir,prompt,options.signal);
         used=candidate;
         break;
-      }catch(err){lastError=err}
+      }catch(err){
+        lastError=err;
+        if(options.signal?.aborted)throw Error("Request cancelled.");
+      }
     }
     if(!result)throw lastError||Error("No AI provider available.");
     const styles={};

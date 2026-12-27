@@ -54,6 +54,13 @@ export class LocalVcrService {
     navigatorScrollTop: 0,
     pendingDecisions: {},
   };
+  private persistTimer: NodeJS.Timeout | null = null;
+  private persistDirty = false;
+  private hasPersistedLogFile = false;
+  private discoveryCache = new Map<
+    string,
+    { at: number; result: ReturnType<typeof discoverWorkspace> }
+  >();
 
   constructor(options?: { pipePath?: string; storeDir?: string; bridgePort?: number }) {
     this.pipePath = options?.pipePath || process.env.VCR_PIPE_PATH || getDefaultPipePath();
@@ -80,6 +87,7 @@ export class LocalVcrService {
   }
 
   async stop(): Promise<void> {
+    this.flushPersistedLog();
     if (this.pipeServer) {
       await new Promise<void>((resolve) => this.pipeServer!.close(() => resolve()));
       this.pipeServer = null;
@@ -98,6 +106,7 @@ export class LocalVcrService {
   private loadPersistedLog(): void {
     const file = this.getStateFilePath();
     if (!fs.existsSync(file)) return;
+    this.hasPersistedLogFile = true;
     try {
       const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
       if (Array.isArray(parsed.hooks)) this.hooks = parsed.hooks.slice(-500).map(({ raw, ...safe }: HookEventPayload) => safe);
@@ -109,24 +118,77 @@ export class LocalVcrService {
     }
   }
 
-  private persistLog(): void {
+  private writePersistedLogNow(): void {
     const file = this.getStateFilePath();
     const tmp = `${file}.tmp`;
+    const compactTabEvents = this.tabEvents
+      .slice(-500)
+      .map(({ elements: _omit, ...safe }) => safe);
     fs.writeFileSync(
       tmp,
-      JSON.stringify(
-        {
-          hooks: this.hooks.slice(-500),
-          tabEvents: this.tabEvents.slice(-500),
-          panelState: this.panelState,
-          lastSelection: this.lastSelection,
-        },
-        null,
-        2,
-      ),
+      JSON.stringify({
+        hooks: this.hooks.slice(-500),
+        tabEvents: compactTabEvents,
+        panelState: this.panelState,
+        lastSelection: this.lastSelection,
+      }),
       "utf8",
     );
     fs.renameSync(tmp, file);
+    this.hasPersistedLogFile = true;
+    this.persistDirty = false;
+  }
+
+  private flushPersistedLog(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (this.persistDirty) {
+      try {
+        this.writePersistedLogNow();
+      } catch {
+        // best effort on shutdown
+      }
+    }
+  }
+
+  private persistLog(): void {
+    this.persistDirty = true;
+    if (!this.hasPersistedLogFile) {
+      // Write immediately once so the state file exists on disk for first-run readers
+      this.writePersistedLogNow();
+      return;
+    }
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      if (!this.persistDirty) return;
+      try {
+        this.writePersistedLogNow();
+      } catch {
+        // best effort
+      }
+    }, 1000);
+    this.persistTimer.unref();
+  }
+
+  private discoverWorkspaceCached(
+    workspacePath: string,
+    forceRefresh = false,
+  ): { discovered: ReturnType<typeof discoverWorkspace>; fresh: boolean } {
+    const cacheKey =
+      process.platform === "win32"
+        ? path.resolve(workspacePath).toLowerCase()
+        : path.resolve(workspacePath);
+    const now = Date.now();
+    const cached = this.discoveryCache.get(cacheKey);
+    if (!forceRefresh && cached && now - cached.at < 30_000) {
+      return { discovered: cached.result, fresh: false };
+    }
+    const result = discoverWorkspace(workspacePath);
+    this.discoveryCache.set(cacheKey, { at: now, result });
+    return { discovered: result, fresh: true };
   }
 
   private startBridgeServer(): Promise<void> {
@@ -285,7 +347,9 @@ export class LocalVcrService {
 
       case "register_project": {
         const workspacePath = String(params.workspacePath || process.cwd());
-        const { project, apps } = discoverWorkspace(workspacePath);
+        const {
+          discovered: { project, apps },
+        } = this.discoverWorkspaceCached(workspacePath, true);
         this.projects.set(project.projectId, project);
         this.review.store.upsertProject(project);
         for (const app of apps) {
@@ -320,12 +384,19 @@ export class LocalVcrService {
         if (this.hooks.length > 500) this.hooks.shift();
         if (event.workspacePath) {
           if (!event.toolName?.includes("vcr_")) this.review.onHook(event.workspacePath, event.hookEventName);
-          const { project, apps } = discoverWorkspace(event.workspacePath);
-          this.projects.set(project.projectId, project);
-          this.review.store.upsertProject(project);
-          for (const app of apps) {
-            this.apps.set(app.appId, app);
-            this.review.store.upsertApp(app);
+          const {
+            discovered: { project, apps },
+            fresh,
+          } = this.discoverWorkspaceCached(event.workspacePath);
+          if (fresh || !this.projects.has(project.projectId)) {
+            this.projects.set(project.projectId, project);
+            this.review.store.runInTransaction(() => {
+              this.review.store.upsertProject(project);
+              for (const app of apps) {
+                this.apps.set(app.appId, app);
+                this.review.store.upsertApp(app);
+              }
+            });
           }
         }
         this.persistLog();

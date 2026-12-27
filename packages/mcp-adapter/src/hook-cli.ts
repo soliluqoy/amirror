@@ -17,29 +17,22 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function ensureService(): Promise<void> {
-  try {
-    const res = await callLocalService("ping", {}, { timeoutMs: 400 });
-    if (res.ok) return;
-  } catch {
-    // start detached
-  }
-  if (fs.existsSync(SERVICE_CLI_PATH)) {
-    const child = spawn(process.execPath, [SERVICE_CLI_PATH], {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-      env: process.env,
-    });
-    child.unref();
-    for (let i = 0; i < 12; i++) {
-      await new Promise((r) => setTimeout(r, 120));
-      try {
-        const res = await callLocalService("ping", {}, { timeoutMs: 400 });
-        if (res.ok) return;
-      } catch {
-        // retry
-      }
+async function spawnServiceAndWait(): Promise<void> {
+  if (!fs.existsSync(SERVICE_CLI_PATH)) return;
+  const child = spawn(process.execPath, [SERVICE_CLI_PATH], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    env: process.env,
+  });
+  child.unref();
+  for (let i = 0; i < 12; i++) {
+    await new Promise((r) => setTimeout(r, 120));
+    try {
+      const res = await callLocalService("ping", {}, { timeoutMs: 400 });
+      if (res.ok) return;
+    } catch {
+      // retry until pipe is listening
     }
   }
 }
@@ -115,19 +108,22 @@ function emitHostOk() {
   console.log(JSON.stringify({ continue: true }));
 }
 
+const hookPayload = {
+  hookEventName,
+  sessionId,
+  turnId,
+  workspacePath,
+  toolName,
+};
+
 try {
-  await ensureService();
-  const resp = await callLocalService(
-    "record_hook",
-    {
-      hookEventName,
-      sessionId,
-      turnId,
-      workspacePath,
-      toolName,
-    },
-    { timeoutMs: 1500 },
-  );
+  let resp: Awaited<ReturnType<typeof callLocalService>>;
+  try {
+    resp = await callLocalService("record_hook", hookPayload, { timeoutMs: 1200 });
+  } catch {
+    await spawnServiceAndWait();
+    resp = await callLocalService("record_hook", hookPayload, { timeoutMs: 1500 });
+  }
   if (!resp.ok) throw new Error(resp.error);
   emitHostOk();
 } catch {

@@ -163,9 +163,11 @@ export function reviewQueue(root,options={}){
       }else if(item.state!=="pending")throw Error("This change was already reviewed.");
       else if(action==="reject"){item.state="rejected";delete item.base}
       else if(action==="accept"){
-        const live=snapshot(root,snapOpts);
-        for(const [file,{old}] of item.base)if(live.get(file)!==old)
-          throw Error("Source changed since this proposal. Request it again against the latest file.");
+        for(const [file,{old}] of item.base){
+          const abs=path.join(root,file);
+          if(!fs.existsSync(abs)||fs.realpathSync(abs)!==abs||fs.lstatSync(abs).nlink!==1||fs.readFileSync(abs,"utf8")!==old)
+            throw Error("Source changed since this proposal. Request it again against the latest file.");
+        }
         write(root,item.base);
         advance(item.base,item);
         item.undo=new Map([...item.base].map(([file,{old,next}])=>[file,{old:next,next:old}]));

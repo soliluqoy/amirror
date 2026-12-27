@@ -24,10 +24,13 @@ const PR_CARD_SCRIPT_PATH = path.join(REPO_ROOT, "scripts", "pr-card.mjs");
 const PANEL_URI = "ui://vcr/panel.html";
 const PANEL_MIME = "text/html;profile=mcp-app";
 const EXPECTED_SERVICE_VERSION = "0.6.0";
-const activeViewers = new Set<ChildProcess>();
+const SERVICE_HEALTH_TTL_MS = 5000;
+const activeViewers = new Map<string, ChildProcess>();
+let lastServiceHealthyAt = 0;
+let cachedPanelHtml: { mtimeMs: number; html: string } | undefined;
 
 function cleanupViewers() {
-  for (const child of activeViewers) {
+  for (const child of activeViewers.values()) {
     try {
       if (!child.killed && child.exitCode === null) child.kill();
     } catch {
@@ -38,11 +41,31 @@ function cleanupViewers() {
 }
 process.on("exit", cleanupViewers);
 
-async function ensureLocalServiceRunning(): Promise<void> {
+function readPanelHtml(): string {
+  if (!fs.existsSync(PANEL_HTML_PATH)) {
+    cachedPanelHtml = undefined;
+    return "<html><body><h1>AMirror Panel not built yet</h1></body></html>";
+  }
+  const stat = fs.statSync(PANEL_HTML_PATH);
+  if (cachedPanelHtml && cachedPanelHtml.mtimeMs === stat.mtimeMs) {
+    return cachedPanelHtml.html;
+  }
+  const html = fs.readFileSync(PANEL_HTML_PATH, "utf8");
+  cachedPanelHtml = { mtimeMs: stat.mtimeMs, html };
+  return html;
+}
+
+async function ensureLocalServiceRunning(force = false): Promise<void> {
+  if (!force && Date.now() - lastServiceHealthyAt < SERVICE_HEALTH_TTL_MS) {
+    return;
+  }
   try {
     const pong = await callLocalService("ping", {}, { timeoutMs: 800 });
     const res = pong.result as { pid?: number; serviceVersion?: string } | undefined;
-    if (pong.ok && res?.serviceVersion === EXPECTED_SERVICE_VERSION) return;
+    if (pong.ok && res?.serviceVersion === EXPECTED_SERVICE_VERSION) {
+      lastServiceHealthyAt = Date.now();
+      return;
+    }
     if (pong.ok && res?.pid && res.pid !== process.pid) {
       // Stale daemon from an earlier build — request graceful shutdown, else terminate cleanly
       await callLocalService("shutdown", {}, { timeoutMs: 500 }).catch(() => {});
@@ -70,7 +93,10 @@ async function ensureLocalServiceRunning(): Promise<void> {
       await new Promise((r) => setTimeout(r, 150));
       try {
         const pong = await callLocalService("ping", {}, { timeoutMs: 500 });
-        if (pong.ok) return;
+        if (pong.ok) {
+          lastServiceHealthyAt = Date.now();
+          return;
+        }
       } catch {
         // retry until pipe is listening
       }
@@ -79,9 +105,23 @@ async function ensureLocalServiceRunning(): Promise<void> {
 }
 
 async function service(method: PipeRequest["method"], args: Record<string, unknown> = {}) {
-  const response = await callLocalService(method, args, { timeoutMs: 55000 });
-  if (!response.ok) throw new Error(response.error || "Local service unavailable");
-  return response;
+  try {
+    const response = await callLocalService(method, args, { timeoutMs: 55000 });
+    if (!response.ok) throw new Error(response.error || "Local service unavailable");
+    lastServiceHealthyAt = Date.now();
+    return response;
+  } catch (err) {
+    // If the cached health check was stale because the daemon exited/restarted, recover once immediately.
+    const msg = err instanceof Error ? err.message : String(err);
+    const isConnectionError = /ENOENT|ECONNREFUSED|EPIPE|ECONNRESET|unavailable|timeout/i.test(msg);
+    if (!isConnectionError) throw err;
+    lastServiceHealthyAt = 0;
+    await ensureLocalServiceRunning(true);
+    const retry = await callLocalService(method, args, { timeoutMs: 55000 });
+    if (!retry.ok) throw new Error(retry.error || "Local service unavailable");
+    lastServiceHealthyAt = Date.now();
+    return retry;
+  }
 }
 
 function checkLiveBridge(workspacePath: string): { present: boolean; path?: string } {
@@ -137,20 +177,40 @@ async function launchViewer(args: {
     cliArgs.push("--open");
   }
 
+  // Deduplicate live viewers per workspacePath so repeated launches don't leak orphan processes
+  const existing = activeViewers.get(workspacePath);
+  if (existing && !existing.killed && existing.exitCode === null) {
+    try {
+      existing.kill();
+    } catch {
+      // best effort
+    }
+    activeViewers.delete(workspacePath);
+  }
+
   const child = spawn(process.execPath, cliArgs, {
     cwd: REPO_ROOT,
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, VCR_PROVIDER: provider },
   });
-  activeViewers.add(child);
-  child.once("exit", () => activeViewers.delete(child));
+  activeViewers.set(workspacePath, child);
+  child.once("exit", () => {
+    if (activeViewers.get(workspacePath) === child) activeViewers.delete(workspacePath);
+  });
 
   const info = await new Promise<Record<string, unknown>>((resolve, reject) => {
-    let stdout = "";
+    let stdoutBuf = "";
     let stderr = "";
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
     const timer = setTimeout(() => {
-      reject(new Error("Viewer startup timed out." + (stderr ? " " + stderr.trim() : "")));
+      finish(() => reject(new Error("Viewer startup timed out." + (stderr ? " " + stderr.trim() : ""))));
     }, 10000);
     child.stdout?.setEncoding("utf8");
     child.stderr?.setEncoding("utf8");
@@ -158,27 +218,29 @@ async function launchViewer(args: {
       if (stderr.length < 4000) stderr += chunk;
     });
     child.stdout?.on("data", (chunk) => {
-      stdout += chunk;
-      const nl = stdout.indexOf("\n");
-      if (nl !== -1) {
-        const line = stdout.slice(0, nl).trim();
+      if (settled) return;
+      stdoutBuf += chunk;
+      let nl = stdoutBuf.indexOf("\n");
+      while (nl !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
         if (line.startsWith("{")) {
-          clearTimeout(timer);
           try {
-            resolve(JSON.parse(line));
-          } catch (e) {
-            reject(e);
+            const parsed = JSON.parse(line);
+            finish(() => resolve(parsed));
+            return;
+          } catch {
+            // Non-JSON log line starting with '{'; keep scanning subsequent lines
           }
         }
+        nl = stdoutBuf.indexOf("\n");
       }
     });
     child.once("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
+      finish(() => reject(err));
     });
     child.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Viewer exited early (code ${code ?? "null"}): ${stderr.trim() || "check local service"}`));
+      finish(() => reject(new Error(`Viewer exited early (code ${code ?? "null"}): ${stderr.trim() || "check local service"}`)));
     });
   });
 
@@ -198,6 +260,8 @@ const reviewMethods = {
 } as const;
 
 const workspace = { type: "string", description: "Absolute path of the local project being reviewed" };
+const readOnlyAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const mutatingSafeAnnotations = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const reviewTools = [
   {
     name: "vcr_capture",
@@ -213,17 +277,20 @@ const reviewTools = [
       },
       required: ["workspacePath", "url"],
     },
+    annotations: mutatingSafeAnnotations,
     _meta: { ui: { resourceUri: PANEL_URI } },
   },
   {
     name: "vcr_timeline",
     description: "List saved visual checkpoints for a project.",
     inputSchema: { type: "object", properties: { workspacePath: workspace, thumbnailIds: {type:"array", maxItems:8, items:{type:"string"}} }, required: ["workspacePath"] },
+    annotations: readOnlyAnnotations,
   },
   {
     name: "vcr_pause",
     description: "Stop automatic recording for this project.",
     inputSchema: { type: "object", properties: { workspacePath: workspace }, required: ["workspacePath"] },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "vcr_compare",
@@ -237,6 +304,7 @@ const reviewTools = [
       },
       required: ["workspacePath", "beforeCheckpointId", "afterCheckpointId"],
     },
+    annotations: readOnlyAnnotations,
     _meta: { ui: { resourceUri: PANEL_URI } },
   },
   {
@@ -258,6 +326,7 @@ const reviewTools = [
       },
       required: ["workspacePath"],
     },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   {
     name: "vcr_keep_checkpoint",
@@ -270,6 +339,7 @@ const reviewTools = [
       },
       required: ["workspacePath"],
     },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
 ];
 
@@ -298,9 +368,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
   if (request.params.uri !== PANEL_URI) {
     throw new Error(`Unknown resource: ${request.params.uri}`);
   }
-  const html = fs.existsSync(PANEL_HTML_PATH)
-    ? fs.readFileSync(PANEL_HTML_PATH, "utf8")
-    : "<html><body><h1>AMirror Panel not built yet</h1></body></html>";
+  const html = readPanelHtml();
 
   return {
     contents: [
@@ -334,6 +402,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           autoWatch: { type: "boolean", description: "Automatically detect a running dev server and start watching (default true)." },
         },
       },
+      annotations: readOnlyAnnotations,
       _meta: {
         ui: { resourceUri: PANEL_URI },
         "com.google.antigravity/ui": {
@@ -361,6 +430,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "boolean",
             description: "Enable numbered source-code edit proposals with diff review and Accept/Reject/Undo (default true when liveUrl is set).",
           },
+          fullStack: {
+            type: "boolean",
+            description: "Enable full-stack backend + API telemetry shadowing when interactivePreview is false.",
+          },
           interactivePreview: {
             type: "boolean",
             description: "Enable universal isolated right-pane full-stack shadow preview before accepting (default true for all workspaces).",
@@ -379,8 +452,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             description: "If __vcr_live.html is not yet present in the workspace, copy live-frame.html there.",
           },
         },
-        required: ["workspacePath"],
       },
+      annotations: mutatingSafeAnnotations,
     },
     {
       name: "vcr_status",
@@ -392,6 +465,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           workspacePath: { type: "string" },
         },
       },
+      annotations: readOnlyAnnotations,
     },
     {
       name: "vcr_record_hook",
@@ -407,6 +481,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
         required: ["hook_event_name"],
       },
+      annotations: mutatingSafeAnnotations,
     },
     {
       name: "vcr_attach_selection",
@@ -437,6 +512,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
         required: ["checkpointId"],
       },
+      annotations: mutatingSafeAnnotations,
     },
     {
       name: "vcr_verify_ui",
@@ -457,8 +533,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             description: "Compare live render against latest saved checkpoint of the same viewport (default true).",
           },
         },
-        required: ["workspacePath", "url"],
+        required: ["url"],
       },
+      annotations: readOnlyAnnotations,
     },
     {
       name: "vcr_export_pr_card",
@@ -474,8 +551,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           publish: { type: "boolean", description: "When true, uploads the interactive PR card to AMirror PR Cloud (Cloudflare R2) and returns a live shareable URL." },
           cloudUrl: { type: "string", description: "Optional custom AMirror PR Cloud Worker URL." },
         },
-        required: ["workspacePath"],
       },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
     {
       name: "vcr_open_external_browser",
@@ -492,6 +569,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
         required: ["url"],
       },
+      annotations: readOnlyAnnotations,
     },
   ],
 }));
@@ -504,7 +582,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 });
 
-async function resolveWorkspacePath(explicit?: unknown): Promise<{
+async function resolveWorkspacePath(explicit?: unknown, includeRecent = false): Promise<{
   workspacePath: string;
   recentProjects: Array<{
     workspacePath: string;
@@ -515,6 +593,9 @@ async function resolveWorkspacePath(explicit?: unknown): Promise<{
     updatedAt: string;
   }>;
 }> {
+  if (typeof explicit === "string" && explicit.trim() && !includeRecent) {
+    return { workspacePath: explicit.trim(), recentProjects: [] };
+  }
   const status = (await service("status")).result as {
     recentProjects?: Array<{
       workspacePath: string;
@@ -544,6 +625,8 @@ async function resolveWorkspacePath(explicit?: unknown): Promise<{
   return { workspacePath: "", recentProjects };
 }
 
+const MAX_SUMMARY_CHECKPOINTS = 15;
+
 async function handleTool(params: { name: string; arguments?: Record<string, unknown> }) {
   const { name, arguments: args = {} } = params;
   await ensureLocalServiceRunning();
@@ -552,12 +635,15 @@ async function handleTool(params: { name: string; arguments?: Record<string, unk
     const method = reviewMethods[name as keyof typeof reviewMethods];
     const { result } = await service(method, args);
     const data = result as any;
+    const allCheckpoints = Array.isArray(data.checkpoints) ? data.checkpoints : [];
     const summary =
       name === "vcr_compare"
         ? { changes: data.changes.length, pixelDiffRatio: data.ratio, uncertainMatches: data.uncertain.length }
         : {
             monitoring: !!data.monitoring,
-            checkpoints: data.checkpoints.map(({ id, seq, cause, timestamp, completeness }: any) => ({
+            totalCheckpoints: allCheckpoints.length,
+            ...(allCheckpoints.length > MAX_SUMMARY_CHECKPOINTS ? { truncated: true } : {}),
+            checkpoints: allCheckpoints.slice(-MAX_SUMMARY_CHECKPOINTS).map(({ id, seq, cause, timestamp, completeness }: any) => ({
               id,
               seq,
               cause,
@@ -573,20 +659,19 @@ async function handleTool(params: { name: string; arguments?: Record<string, unk
     };
     return {
       content: [{ type: "text", text: JSON.stringify(summary) }],
-      structuredContent: { panelOnlyData },
       _meta: { panelOnlyData },
     };
   }
 
   switch (name) {
     case "vcr_open_panel": {
-      const { workspacePath, recentProjects } = await resolveWorkspacePath(args.workspacePath);
+      const hasExplicit = typeof args.workspacePath === "string" && args.workspacePath.trim().length > 0;
+      const { workspacePath, recentProjects } = await resolveWorkspacePath(args.workspacePath, !hasExplicit);
       if (!workspacePath) {
         const emptyData = { workspacePath: "", checkpoints: [], recentProjects };
         const panelOnlyData = { workspacePath: "", data: emptyData };
         return {
           content: [{ type: "text", text: "AMirror ready. Choose a project or enter a project folder to start watching." }],
-          structuredContent: { panelOnlyData },
           _meta: { ui: { resourceUri: PANEL_URI }, panelOnlyData },
         };
       }
@@ -609,7 +694,6 @@ async function handleTool(params: { name: string; arguments?: Record<string, unk
               ".",
           },
         ],
-        structuredContent: { panelOnlyData },
         _meta: { ui: { resourceUri: PANEL_URI }, panelOnlyData },
       };
     }
@@ -640,7 +724,6 @@ async function handleTool(params: { name: string; arguments?: Record<string, unk
             }),
           },
         ],
-        structuredContent: { panelOnlyData },
         _meta: { panelOnlyData },
       };
     }

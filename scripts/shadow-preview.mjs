@@ -12,6 +12,8 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { startPreview as startPostaiPreview } from "./postai-preview.mjs";
 
 const SKIP_COPY_DIRS = new Set([
@@ -87,8 +89,11 @@ export function detectShadowAdapter(root, files) {
   if (allDeps.next) {
     return { kind: "next", label: "Next.js (shadow dev server)", pkg };
   }
-  if (allDeps.vite || allDeps["@vitejs/plugin-react"] || allDeps.astro || allDeps["@sveltejs/kit"]) {
-    const fw = allDeps.astro ? "Astro" : allDeps["@sveltejs/kit"] ? "SvelteKit" : "Vite";
+  if (allDeps.astro) {
+    return { kind: "astro", label: "Astro (shadow dev server)", pkg };
+  }
+  if (allDeps.vite || allDeps["@vitejs/plugin-react"] || allDeps["@sveltejs/kit"]) {
+    const fw = allDeps["@sveltejs/kit"] ? "SvelteKit" : "Vite";
     return { kind: "vite", label: `${fw} (shadow dev server)`, pkg };
   }
   if (scripts.dev || scripts.start) {
@@ -150,7 +155,7 @@ function materializeShadowWorkspace(root, files) {
         if (copiedBytes > MAX_COPY_BYTES) return;
         const destFile = path.join(shadowDir, rel);
         fs.mkdirSync(path.dirname(destFile), { recursive: true });
-        fs.copyFileSync(srcFile, destFile);
+        fs.copyFileSync(srcFile, destFile, fs.constants.COPYFILE_FICLONE);
       } catch {
         // skip unreadable/transient files
       }
@@ -216,6 +221,19 @@ function killProcessTree(child) {
 function telemetryBootstrapScript() {
   return `<script>(function(){
 try{
+  for(const name of ["localStorage","sessionStorage"]){
+    try{window[name].getItem("__amirror_probe");}catch{
+      const data=new Map();
+      Object.defineProperty(window,name,{configurable:true,value:{
+        get length(){return data.size;},
+        key:function(i){return Array.from(data.keys())[i]??null;},
+        getItem:function(k){return data.has(String(k))?data.get(String(k)):null;},
+        setItem:function(k,v){data.set(String(k),String(v));},
+        removeItem:function(k){data.delete(String(k));},
+        clear:function(){data.clear();}
+      }});
+    }
+  }
   const origFetch=window.fetch.bind(window);
   window.fetch=async function(input,init){
     const urlStr=typeof input==="string"?input:(input&&input.url)||"";
@@ -288,9 +306,16 @@ async function startStaticShadow(shadowDir, viewerOrigin, adapter) {
       res.end();
       return;
     }
-    const cleanRel = decodeURIComponent(rawUrl.slice(prefix.length).split("?")[0] || "index.html");
+    let cleanRel;
+    try {
+      cleanRel = decodeURIComponent(rawUrl.slice(prefix.length).split("?")[0] || "index.html");
+    } catch {
+      res.writeHead(400);
+      res.end();
+      return;
+    }
     const targetPath = path.resolve(staticRoot, cleanRel || "index.html");
-    if (!targetPath.startsWith(staticRoot)) {
+    if (targetPath !== staticRoot && !targetPath.startsWith(staticRoot + path.sep)) {
       res.writeHead(403);
       res.end();
       return;
@@ -320,7 +345,12 @@ async function startStaticShadow(shadowDir, viewerOrigin, adapter) {
       res.end(html);
       return;
     }
-    res.end(fs.readFileSync(finalFile));
+    const stream = fs.createReadStream(finalFile);
+    stream.on("error", () => {
+      if (!res.headersSent) res.writeHead(500);
+      res.destroy();
+    });
+    stream.pipe(res);
   });
 
   await new Promise((resolve, reject) => {
@@ -359,6 +389,11 @@ function buildSpawnSpec(adapter, shadowDir, port) {
     return fs.existsSync(local) ? local : null;
   };
 
+  if (adapter.kind === "astro") {
+    const astroBin = binOf("astro");
+    if (astroBin) return { cmd: astroBin, args: ["dev", "--port", String(port), "--host", "127.0.0.1"] };
+    return { cmd: npxCmd, args: ["--no-install", "astro", "dev", "--port", String(port), "--host", "127.0.0.1"] };
+  }
   if (adapter.kind === "vite") {
     const viteBin = binOf("vite");
     if (viteBin) return { cmd: viteBin, args: ["--port", String(port), "--host", "127.0.0.1", "--strictPort"] };
@@ -455,6 +490,11 @@ async function startDevServerShadow(shadowDir, viewerOrigin, adapter) {
       return;
     }
     const t0 = Date.now();
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    res.on("close", onClose);
     try {
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
@@ -468,6 +508,7 @@ async function startDevServerShadow(shadowDir, viewerOrigin, adapter) {
         method,
         headers,
         redirect: "manual",
+        signal: controller.signal,
         ...(hasBody ? { body: req, duplex: "half" } : {}),
       });
       const ct = up.headers.get("content-type") || "";
@@ -477,10 +518,18 @@ async function startDevServerShadow(shadowDir, viewerOrigin, adapter) {
       }
       for (const [k, v] of up.headers.entries()) {
         const low = k.toLowerCase();
-        if (["x-frame-options", "content-security-policy", "content-encoding", "content-length", "transfer-encoding", "connection"].includes(low)) {
+        if (["set-cookie", "x-frame-options", "content-security-policy", "content-encoding", "content-length", "transfer-encoding", "connection"].includes(low)) {
+          continue;
+        }
+        if (low === "location" && v.startsWith(upstreamOrigin)) {
+          res.setHeader("location", proxyOrigin + v.slice(upstreamOrigin.length));
           continue;
         }
         res.setHeader(low, v);
+      }
+      const setCookies = typeof up.headers.getSetCookie === "function" ? up.headers.getSetCookie() : [];
+      if (setCookies.length > 0) {
+        res.setHeader("set-cookie", setCookies);
       }
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("Access-Control-Allow-Origin", "*");
@@ -488,13 +537,19 @@ async function startDevServerShadow(shadowDir, viewerOrigin, adapter) {
         res.setHeader("Content-Security-Policy", `frame-ancestors ${viewerOrigin}`);
       }
       res.statusCode = up.status;
-      const buf = Buffer.from(await up.arrayBuffer());
+      if (method === "HEAD" || up.status === 204 || up.status === 304 || !up.body) {
+        if (up.body) await up.body.cancel().catch(() => {});
+        res.end();
+        return;
+      }
       if (ct.includes("text/html")) {
-        res.end(injectTelemetryIntoHtml(buf.toString("utf8")));
+        const html = await up.text();
+        res.end(injectTelemetryIntoHtml(html));
       } else {
-        res.end(buf);
+        await pipeline(Readable.fromWeb(up.body), res);
       }
     } catch (err) {
+      if (controller.signal.aborted || res.destroyed) return;
       apiLogs.push({
         method,
         path: rawUrl,
@@ -507,8 +562,51 @@ async function startDevServerShadow(shadowDir, viewerOrigin, adapter) {
       if (!res.headersSent) {
         res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: "Shadow upstream unreachable" }));
+      } else {
+        res.destroy();
       }
+    } finally {
+      res.off("close", onClose);
     }
+  });
+
+  // Transparent loopback WebSocket / HMR tunnel so Vite/Next/Astro HMR does not error-loop in shadow preview
+  proxyServer.on("upgrade", (req, clientSocket, head) => {
+    const rawUrl = req.url || "/";
+    const upstreamSocket = net.connect(upstreamPort, "127.0.0.1", () => {
+      const headerLines = [`${req.method || "GET"} ${rawUrl} HTTP/1.1`];
+      const rawHeaders = req.rawHeaders || [];
+      let sawHost = false;
+      for (let i = 0; i < rawHeaders.length; i += 2) {
+        const key = rawHeaders[i];
+        let val = rawHeaders[i + 1];
+        const low = key.toLowerCase();
+        if (low === "host") {
+          sawHost = true;
+          val = `127.0.0.1:${upstreamPort}`;
+        } else if (low === "origin" && val.toLowerCase() === proxyOrigin.toLowerCase()) {
+          val = upstreamOrigin;
+        }
+        headerLines.push(`${key}: ${val}`);
+      }
+      if (!sawHost) headerLines.push(`Host: 127.0.0.1:${upstreamPort}`);
+      upstreamSocket.write(headerLines.join("\r\n") + "\r\n\r\n");
+      if (head && head.length > 0) upstreamSocket.write(head);
+      clientSocket.pipe(upstreamSocket);
+      upstreamSocket.pipe(clientSocket);
+    });
+    const cleanup = () => {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+    };
+    upstreamSocket.on("error", cleanup);
+    clientSocket.on("error", cleanup);
+    upstreamSocket.on("close", () => {
+      if (!clientSocket.destroyed) clientSocket.end();
+    });
+    clientSocket.on("close", () => {
+      if (!upstreamSocket.destroyed) upstreamSocket.end();
+    });
   });
 
   await new Promise((resolve, reject) => {
@@ -537,6 +635,32 @@ async function startDevServerShadow(shadowDir, viewerOrigin, adapter) {
       }, 200).unref();
     },
   };
+}
+
+/**
+ * Best-effort cleanup of orphaned amirror-shadow-* / vcr-shadow-* temp directories left by prior crashed sessions.
+ */
+export function sweepStaleShadowDirs(maxAgeMs = 6 * 60 * 60 * 1000) {
+  const tmpDir = os.tmpdir();
+  const cutoff = Date.now() - maxAgeMs;
+  fs.promises
+    .readdir(tmpDir, { withFileTypes: true })
+    .then(async (entries) => {
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (!entry.name.startsWith("amirror-shadow-") && !entry.name.startsWith("vcr-shadow-")) continue;
+        const full = path.join(tmpDir, entry.name);
+        try {
+          const stat = await fs.promises.stat(full);
+          if (stat.mtimeMs < cutoff) {
+            await fs.promises.rm(full, { recursive: true, force: true, maxRetries: 2, retryDelay: 50 });
+          }
+        } catch {
+          // ignore active or unreadable dirs
+        }
+      }
+    })
+    .catch(() => {});
 }
 
 /**

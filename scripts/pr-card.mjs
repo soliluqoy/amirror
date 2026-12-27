@@ -95,6 +95,7 @@ export function buildPrCardHtml({
   afterLabel,
   comparison,
   verifyReport,
+  markdown,
 }) {
   const beforeImg = typeof comparison?.before === "string" ? comparison.before : "";
   const afterImg = typeof comparison?.after === "string" ? comparison.after : "";
@@ -102,6 +103,11 @@ export function buildPrCardHtml({
   const changes = Array.isArray(comparison?.changes) ? comparison.changes : [];
   const fileDiffs = Array.isArray(comparison?.fileDiffs) ? comparison.fileDiffs : [];
   const generatedAt = new Date().toISOString();
+  const prMarkdown =
+    typeof markdown === "string" && markdown
+      ? markdown
+      : buildPrMarkdown({ projectName, beforeLabel, afterLabel, comparison, verifyReport });
+  const safeJson = (val) => JSON.stringify(val).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
 
   const changeRows = changes.length
     ? changes
@@ -159,10 +165,11 @@ button.active{background:#7cead0;color:#0d231e;border-color:transparent;font-wei
 main{max-width:1320px;margin:0 auto;padding:18px 20px;display:grid;gap:18px}
 .stage{background:#151b23;border:1px solid #27313d;border-radius:12px;padding:14px;overflow:hidden}
 .split-wrap{position:relative;width:100%;max-height:70vh;overflow:auto;border-radius:8px;background:#0b0e12}
-.split-box{position:relative;display:inline-block;width:100%}
-.split-box img{display:block;width:100%;height:auto;user-select:none}
-.split-after{position:absolute;inset:0;overflow:hidden;border-right:2px solid #7cead0}
+.split-box{position:relative;display:inline-block;width:100%;cursor:ew-resize;touch-action:none}
+.split-box img{display:block;width:100%;height:auto;user-select:none;pointer-events:none}
+.split-after{position:absolute;inset:0;overflow:hidden;border-right:2px solid #7cead0;pointer-events:none}
 .split-after img{max-width:none}
+.split-handle{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:30px;height:30px;border-radius:50%;background:#131820;border:2px solid #7cead0;color:#7cead0;display:grid;place-items:center;font:700 13px/1 system-ui;pointer-events:none;box-shadow:0 2px 10px #000a}
 .slider-row{display:flex;align-items:center;gap:10px;margin-top:10px;color:#9eb0bf;font-size:13px}
 .slider-row input{flex:1;accent-color:#7cead0}
 .sbs{display:grid;grid-template-columns:1fr 1fr;gap:12px}
@@ -201,6 +208,7 @@ footer a{color:#7cead0;text-decoration:none}
     <button id="mSplit" class="active">Split slider</button>
     <button id="mSbs">Side by side</button>
     ${rawDiffImg ? '<button id="mDiff">Pixel diff</button>' : ""}
+    <button id="copyMd" title="Copy PR Markdown summary to clipboard">Copy PR Markdown</button>
   </div>
 </header>
 <main>
@@ -208,16 +216,16 @@ footer a{color:#7cead0;text-decoration:none}
     <div id="vSplit">
       ${
         beforeImg && afterImg
-          ? `<div class="split-wrap"><div class="split-box" id="sbox"><img src="${afterImg}" alt="After"><div class="split-after" id="clip" style="width:50%"><img id="bimg" src="${beforeImg}" alt="Before"></div></div></div>
+          ? `<div class="split-wrap"><div class="split-box" id="sbox" title="Drag across image to compare Before and After"><img id="aimg" alt="After"><div class="split-after" id="clip" style="width:50%"><img id="bimg" alt="Before"></div><div class="split-handle" id="shandle" aria-hidden="true">‹›</div></div></div>
       <div class="slider-row"><span>Before (${escHtml(beforeLabel)})</span><input id="rng" type="range" min="0" max="100" value="50"><span>After (${escHtml(afterLabel)})</span></div>`
           : `<div class="empty">Visual frames unavailable for one or both checkpoints.</div>`
       }
     </div>
     <div id="vSbs" class="sbs" hidden>
-      <figure><figcaption>Before (${escHtml(beforeLabel)})</figcaption>${beforeImg ? `<img src="${beforeImg}" alt="Before">` : '<div class="empty">Unavailable</div>'}</figure>
-      <figure><figcaption>After (${escHtml(afterLabel)})</figcaption>${afterImg ? `<img src="${afterImg}" alt="After">` : '<div class="empty">Unavailable</div>'}</figure>
+      <figure><figcaption>Before (${escHtml(beforeLabel)})</figcaption>${beforeImg ? `<img id="sbsBefore" alt="Before">` : '<div class="empty">Unavailable</div>'}</figure>
+      <figure><figcaption>After (${escHtml(afterLabel)})</figcaption>${afterImg ? `<img id="sbsAfter" alt="After">` : '<div class="empty">Unavailable</div>'}</figure>
     </div>
-    ${rawDiffImg ? `<div id="vDiff" hidden><img class="diff-img" src="${rawDiffImg}" alt="Pixel diff"></div>` : ""}
+    ${rawDiffImg ? `<div id="vDiff" hidden><img class="diff-img" id="diffImg" alt="Pixel diff"></div>` : ""}
   </section>
   <section class="grid">
     <div class="card"><h2>Semantic Visual Changes (${changes.length})</h2>${changeRows}</div>
@@ -227,9 +235,35 @@ footer a{color:#7cead0;text-decoration:none}
 <footer>Generated ${escHtml(generatedAt)} with <a href="https://github.com/soliluqoy/amirror" target="_blank" rel="noreferrer">AMirror</a> — Live Split Full-Stack Sandbox &amp; Visual Diff</footer>
 <script>
 const $=id=>document.getElementById(id);
-const rng=$("rng"),clip=$("clip"),bimg=$("bimg"),sbox=$("sbox");
+const BEFORE_IMG=${safeJson(beforeImg)};
+const AFTER_IMG=${safeJson(afterImg)};
+const DIFF_IMG=${safeJson(rawDiffImg)};
+const PR_MARKDOWN=${safeJson(prMarkdown)};
+for(const [id,src] of [["bimg",BEFORE_IMG],["sbsBefore",BEFORE_IMG],["aimg",AFTER_IMG],["sbsAfter",AFTER_IMG],["diffImg",DIFF_IMG]]){
+  const el=$(id);if(el&&src)el.src=src;
+}
+const rng=$("rng"),clip=$("clip"),bimg=$("bimg"),sbox=$("sbox"),shandle=$("shandle");
 function syncW(){if(bimg&&sbox)bimg.style.width=sbox.clientWidth+"px";}
-if(rng&&clip){rng.oninput=()=>{clip.style.width=rng.value+"%"};window.addEventListener("resize",syncW);if(bimg)bimg.onload=syncW;syncW();}
+function setPct(v){
+  const pct=Math.max(0,Math.min(100,Math.round(v*10)/10));
+  if(clip)clip.style.width=pct+"%";
+  if(shandle)shandle.style.left=pct+"%";
+  if(rng)rng.value=String(Math.round(pct));
+}
+if(rng&&clip){
+  rng.oninput=()=>setPct(Number(rng.value));
+  if(sbox){
+    const updateFromClientX=clientX=>{
+      const r=sbox.getBoundingClientRect();
+      if(r.width>0)setPct((100*(clientX-r.left))/r.width);
+    };
+    sbox.onpointerdown=e=>{if(e.button!==0)return;sbox.setPointerCapture(e.pointerId);updateFromClientX(e.clientX);};
+    sbox.onpointermove=e=>{if(sbox.hasPointerCapture(e.pointerId))updateFromClientX(e.clientX);};
+  }
+  window.addEventListener("resize",syncW);
+  if(bimg)bimg.onload=syncW;
+  syncW();
+}
 function setMode(m){
   for(const [id,v] of [["mSplit","vSplit"],["mSbs","vSbs"],["mDiff","vDiff"]]){
     if($(id))$(id).classList.toggle("active",id===m);
@@ -240,6 +274,16 @@ function setMode(m){
 if($("mSplit"))$("mSplit").onclick=()=>setMode("mSplit");
 if($("mSbs"))$("mSbs").onclick=()=>setMode("mSbs");
 if($("mDiff"))$("mDiff").onclick=()=>setMode("mDiff");
+if($("copyMd"))$("copyMd").onclick=async()=>{
+  const btn=$("copyMd");
+  try{
+    await navigator.clipboard.writeText(PR_MARKDOWN);
+    btn.textContent="Copied!";
+    setTimeout(()=>{btn.textContent="Copy PR Markdown";},1500);
+  }catch{
+    prompt("Copy PR Markdown:",PR_MARKDOWN);
+  }
+};
 </script>
 </body>
 </html>`;
@@ -259,7 +303,6 @@ export function writePrEvidenceCard({
   const htmlPath = path.join(targetDir, "amirror-pr-card.html");
   const markdownPath = path.join(targetDir, "amirror-pr-summary.md");
 
-  const html = buildPrCardHtml({ projectName, beforeLabel, afterLabel, comparison, verifyReport });
   const markdown = buildPrMarkdown({
     projectName,
     beforeLabel,
@@ -268,6 +311,7 @@ export function writePrEvidenceCard({
     verifyReport,
     htmlFileName: path.basename(htmlPath),
   });
+  const html = buildPrCardHtml({ projectName, beforeLabel, afterLabel, comparison, verifyReport, markdown });
 
   fs.writeFileSync(htmlPath, html, "utf8");
   fs.writeFileSync(markdownPath, markdown, "utf8");

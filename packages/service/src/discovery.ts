@@ -183,14 +183,27 @@ function inferDevUrlFromDir(dir: string, pkg: Record<string, any> | null, framew
   return port ? `http://127.0.0.1:${port}/` : undefined;
 }
 
-async function probeCandidateUrl(candidate: string, timeoutMs = 280): Promise<string | null> {
+async function probeCandidateUrl(
+  candidate: string,
+  timeoutMs = 280,
+  externalSignal?: AbortSignal,
+): Promise<string | null> {
   try {
     const parsed = new URL(candidate);
-    if (parsed.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(parsed.hostname)) return null;
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname)
+    ) {
+      return null;
+    }
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = externalSignal
+      ? AbortSignal.any([timeoutSignal, externalSignal])
+      : timeoutSignal;
     const res = await fetch(parsed.href, {
       method: "GET",
       redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
     if (res.body) await res.body.cancel().catch(() => {});
     if (res.status > 0 && res.status < 500) {
@@ -201,14 +214,54 @@ async function probeCandidateUrl(candidate: string, timeoutMs = 280): Promise<st
       }
     }
   } catch {
-    // port closed or timed out
+    // port closed, aborted, or timed out
   }
   return null;
 }
 
 /**
- * Concurrently probes project-hinted and common local dev server ports on loopback
- * without mutating state. Returns the highest-priority live dev URL, if any.
+ * Probes candidates concurrently and returns the highest-priority live URL as soon as
+ * all higher-priority candidates have either succeeded or settled, aborting remaining probes.
+ */
+async function probeOrderedBatch(candidates: string[], timeoutMs = 280): Promise<string | undefined> {
+  if (candidates.length === 0) return undefined;
+  const controller = new AbortController();
+  const settled: Array<string | null | undefined> = new Array(candidates.length).fill(undefined);
+
+  return new Promise<string | undefined>((resolve) => {
+    let done = false;
+    let remaining = candidates.length;
+
+    const tryResolve = () => {
+      if (done) return;
+      for (let i = 0; i < candidates.length; i++) {
+        if (settled[i] === undefined) return; // higher-priority candidate still pending
+        if (typeof settled[i] === "string") {
+          done = true;
+          controller.abort();
+          resolve(settled[i] as string);
+          return;
+        }
+      }
+      if (remaining === 0) {
+        done = true;
+        resolve(undefined);
+      }
+    };
+
+    candidates.forEach((candidate, idx) => {
+      void probeCandidateUrl(candidate, timeoutMs, controller.signal).then((res) => {
+        settled[idx] = res;
+        remaining -= 1;
+        tryResolve();
+      });
+    });
+  });
+}
+
+/**
+ * Probes project-hinted URLs first and short-circuits immediately once a live dev server
+ * responds, falling back to common loopback dev ports only if needed.
  */
 export async function probeLiveDevUrl(
   workspacePath: string,
@@ -217,35 +270,42 @@ export async function probeLiveDevUrl(
 ): Promise<string | undefined> {
   const excluded = new Set(excludePorts.filter((p) => Number.isInteger(p) && p > 0));
   const { apps } = discoverWorkspace(workspacePath);
-  const candidates: string[] = [];
+  const priorityCandidates: string[] = [];
+  const fallbackCandidates: string[] = [];
   const seen = new Set<string>();
 
-  const pushCandidate = (raw?: string) => {
+  const pushTo = (list: string[], raw?: string) => {
     if (!raw) return;
     try {
       const u = new URL(raw);
-      if (u.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(u.hostname)) return;
-      const port = Number(u.port || 80);
+      if (
+        (u.protocol !== "http:" && u.protocol !== "https:") ||
+        !["127.0.0.1", "localhost", "[::1]"].includes(u.hostname)
+      ) {
+        return;
+      }
+      const port = Number(u.port || (u.protocol === "https:" ? 443 : 80));
       if (excluded.has(port)) return;
       const normalized = `${u.origin}/`;
       if (!seen.has(normalized)) {
         seen.add(normalized);
-        candidates.push(normalized);
+        list.push(normalized);
       }
     } catch {
       // ignore invalid candidate
     }
   };
 
-  for (const u of preferredUrls) pushCandidate(u);
-  for (const app of apps) pushCandidate(app.devUrl);
+  for (const u of preferredUrls) pushTo(priorityCandidates, u);
+  for (const app of apps) pushTo(priorityCandidates, app.devUrl);
   for (const port of [5173, 3000, 4321, 8787, 8080, 4173, 5174, 3001, 3002, 5175]) {
     if (excluded.has(port)) continue;
-    pushCandidate(`http://127.0.0.1:${port}/`);
+    pushTo(fallbackCandidates, `http://127.0.0.1:${port}/`);
   }
 
-  const results = await Promise.all(candidates.map((c) => probeCandidateUrl(c)));
-  return results.find((r): r is string => typeof r === "string");
+  const priorityHit = await probeOrderedBatch(priorityCandidates, 240);
+  if (priorityHit) return priorityHit;
+  return probeOrderedBatch(fallbackCandidates, 240);
 }
 
 function expandSimpleWorkspacePattern(root: string, pattern: string): string[] {

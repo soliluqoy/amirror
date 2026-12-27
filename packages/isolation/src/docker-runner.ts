@@ -6,21 +6,40 @@ import type { IsolationRunnerRequest, IsolationRunnerResult } from "@vcr/contrac
 const execFileAsync = promisify(execFile);
 
 export const DEFAULT_DOCKER_IMAGE = "node:24-alpine";
+const MAX_OUTPUT_CHARS = 2 * 1024 * 1024;
+const dockerAvailCache = new Map<string, { value: { available: boolean; serverVersion?: string; error?: string }; expiresAt: number }>();
+
+function appendBounded(current: string, chunk: Buffer): string {
+  if (current.length >= MAX_OUTPUT_CHARS) return current;
+  const text = chunk.toString("utf8");
+  const remaining = MAX_OUTPUT_CHARS - current.length;
+  if (text.length <= remaining) return current + text;
+  return current + text.slice(0, remaining) + "\n...[output truncated at 2MB]";
+}
 
 export async function isDockerAvailable(dockerBin = "docker"): Promise<{
   available: boolean;
   serverVersion?: string;
   error?: string;
 }> {
+  const now = Date.now();
+  const cached = dockerAvailCache.get(dockerBin);
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
+  }
   try {
     const { stdout } = await execFileAsync(dockerBin, [
       "info",
       "--format",
       "{{.ServerVersion}}",
     ], { timeout: 6000 });
-    return { available: true, serverVersion: stdout.trim() };
+    const value = { available: true, serverVersion: stdout.trim() };
+    dockerAvailCache.set(dockerBin, { value, expiresAt: now + 60_000 });
+    return value;
   } catch (err) {
-    return { available: false, error: String(err) };
+    const value = { available: false, error: String(err) };
+    dockerAvailCache.set(dockerBin, { value, expiresAt: now + 5_000 });
+    return value;
   }
 }
 
@@ -82,8 +101,8 @@ export async function runInDockerContainer(
       child.kill("SIGKILL");
     }, req.timeoutMs ?? 30000);
 
-    child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
-    child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+    child.stdout.on("data", (d) => (stdout = appendBounded(stdout, d)));
+    child.stderr.on("data", (d) => (stderr = appendBounded(stderr, d)));
 
     child.on("close", (code) => {
       clearTimeout(timer);

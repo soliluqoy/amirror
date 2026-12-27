@@ -6,6 +6,16 @@ import { promisify } from "node:util";
 import type { IsolationRunnerRequest, IsolationRunnerResult } from "@vcr/contracts";
 
 const execFileAsync = promisify(execFile);
+const MAX_OUTPUT_CHARS = 2 * 1024 * 1024;
+let bwrapCache: { available: boolean; error?: string } | null = null;
+
+function appendBounded(current: string, chunk: Buffer): string {
+  if (current.length >= MAX_OUTPUT_CHARS) return current;
+  const text = chunk.toString("utf8");
+  const remaining = MAX_OUTPUT_CHARS - current.length;
+  if (text.length <= remaining) return current + text;
+  return current + text.slice(0, remaining) + "\n...[output truncated at 2MB]";
+}
 
 export async function isMacosSeatbeltAvailable(): Promise<{ available: boolean; error?: string }> {
   if (process.platform !== "darwin") {
@@ -21,9 +31,11 @@ export async function isLinuxBwrapAvailable(): Promise<{ available: boolean; err
   if (process.platform !== "linux") {
     return { available: false, error: "Bubblewrap is only supported on Linux." };
   }
+  if (bwrapCache) return bwrapCache;
   try {
     await execFileAsync("bwrap", ["--version"], { timeout: 3000 });
-    return { available: true };
+    bwrapCache = { available: true };
+    return bwrapCache;
   } catch (err) {
     return { available: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -91,8 +103,8 @@ export async function runInMacosSeatbelt(
       child.kill("SIGKILL");
     }, timeoutMs);
 
-    child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
-    child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+    child.stdout.on("data", (d) => (stdout = appendBounded(stdout, d)));
+    child.stderr.on("data", (d) => (stderr = appendBounded(stderr, d)));
     child.on("close", (code) => {
       clearTimeout(timer);
       resolve({
@@ -176,8 +188,8 @@ export async function runInLinuxBwrap(
       child.kill("SIGKILL");
     }, timeoutMs);
 
-    child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
-    child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+    child.stdout.on("data", (d) => (stdout = appendBounded(stdout, d)));
+    child.stderr.on("data", (d) => (stderr = appendBounded(stderr, d)));
     child.on("close", (code) => {
       clearTimeout(timer);
       resolve({

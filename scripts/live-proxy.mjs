@@ -3,7 +3,6 @@
 import fs from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
-import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 const DEFAULT_FRAME_FILE = new URL("./live-frame.html", import.meta.url);
@@ -97,32 +96,51 @@ function parseConnectionHeader(value) {
   return names;
 }
 
-function buildUpstreamHeaders(reqHeaders, proxyOrigin, targetOrigin) {
-  const headers = new Headers();
+function buildUpstreamHeaders(reqHeaders, proxyOrigin, targetOrigin, upstreamHostHeader) {
+  const headers = { host: upstreamHostHeader };
   const connectionTokens = parseConnectionHeader(reqHeaders.connection);
   for (const [rawName, rawValue] of Object.entries(reqHeaders)) {
     if (rawValue === undefined) continue;
     const name = rawName.toLowerCase();
     if (
       name === "host" ||
-      name === "content-length" ||
       HOP_BY_HOP_HEADERS.has(name) ||
       connectionTokens.has(name)
     ) {
       continue;
     }
-    const values = Array.isArray(rawValue) ? rawValue : [rawValue];
-    for (const val of values) {
-      let forwarded = String(val);
+    const rewriteVal = (val) => {
+      const str = String(val);
       if (name === "origin") {
-        forwarded = forwarded.toLowerCase() === proxyOrigin.toLowerCase() ? targetOrigin : forwarded;
-      } else if (name === "referer") {
-        forwarded = rewriteOriginPrefix(forwarded, proxyOrigin, targetOrigin);
+        return str.toLowerCase() === proxyOrigin.toLowerCase() ? targetOrigin : str;
       }
-      headers.append(name, forwarded);
-    }
+      if (name === "referer") {
+        return rewriteOriginPrefix(str, proxyOrigin, targetOrigin);
+      }
+      return str;
+    };
+    headers[name] = Array.isArray(rawValue) ? rawValue.map(rewriteVal) : rewriteVal(rawValue);
   }
   return headers;
+}
+
+function escapeHtml(text) {
+  return String(text ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function render502Html(upstreamOrigin, detail) {
+  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dev Server Reconnecting…</title>
+<style>body{margin:0;min-height:100dvh;display:grid;place-items:center;font:14px/1.5 system-ui,-apple-system,sans-serif;background:#0e1217;color:#e7edf3}
+.card{max-width:440px;padding:22px 24px;border-radius:12px;background:#151b23;border:1px solid #27313d;text-align:center}
+h1{margin:0 0 8px;font-size:17px}p{margin:6px 0;color:#9eb0bf}code{color:#7cead0;font-size:12.5px}
+button{margin-top:12px;font:inherit;padding:7px 14px;border-radius:8px;border:0;background:#7cead0;color:#0d231e;font-weight:650;cursor:pointer}</style>
+<div class="card"><h1>Local dev server unreachable</h1><p>Waiting for <code>${escapeHtml(upstreamOrigin)}</code> to come back online…</p>
+<p style="font-size:12px">${escapeHtml(detail)}</p><p id="cd">Retrying in 3s…</p><button onclick="location.reload()">Retry now</button></div>
+<script>let n=3;const el=document.getElementById("cd");setInterval(()=>{n--;if(n<=0)location.reload();else el.textContent="Retrying in "+n+"s…"},1000);</script></html>`;
 }
 
 function hasRequestBody(req) {
@@ -137,8 +155,24 @@ export async function startLiveProxy(targetOrigin, options = {}) {
   const upstreamOrigin = validateTargetOrigin(targetOrigin);
   let viewerOrigin = normalizeViewerOrigin(options.viewerOrigin);
   const frameFile = options.frameFile ?? DEFAULT_FRAME_FILE;
+  const parsedUpstream = new URL(upstreamOrigin);
+  const upstreamHost = parsedUpstream.hostname;
+  const upstreamPort = Number(parsedUpstream.port);
+  const upstreamHostHeader = `${upstreamHost}:${upstreamPort}`;
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
 
   let proxyOrigin = "";
+  let cachedFrameHtml = null;
+  let cachedFrameMtime = -1;
+
+  async function readLiveFrameHtml() {
+    const stat = await fs.stat(frameFile);
+    if (cachedFrameHtml === null || stat.mtimeMs !== cachedFrameMtime) {
+      cachedFrameHtml = await fs.readFile(frameFile, "utf8");
+      cachedFrameMtime = stat.mtimeMs;
+    }
+    return cachedFrameHtml;
+  }
 
   const server = http.createServer(async (req, res) => {
     const method = (req.method || "GET").toUpperCase();
@@ -148,7 +182,7 @@ export async function startLiveProxy(targetOrigin, options = {}) {
 
     if (method === "GET" && pathname === "/__vcr_live.html") {
       try {
-        const html = await fs.readFile(frameFile, "utf8");
+        const html = await readLiveFrameHtml();
         const ancestor = viewerOrigin ?? "'self'";
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
@@ -170,96 +204,111 @@ export async function startLiveProxy(targetOrigin, options = {}) {
     }
 
     const pathAndQuery = rawUrl.startsWith("/") ? rawUrl : "/" + rawUrl;
-    const upstreamUrl = upstreamOrigin + pathAndQuery;
-    const controller = new AbortController();
+    const headers = buildUpstreamHeaders(req.headers, proxyOrigin, upstreamOrigin, upstreamHostHeader);
+    let aborted = false;
+
+    const upstreamReq = http.request({
+      hostname: upstreamHost,
+      port: upstreamPort,
+      path: pathAndQuery,
+      method,
+      headers,
+      agent,
+    });
+
     const onClose = () => {
-      if (!res.writableEnded) controller.abort();
+      if (!res.writableEnded) {
+        aborted = true;
+        upstreamReq.destroy();
+      }
     };
     res.on("close", onClose);
 
-    try {
-      const headers = buildUpstreamHeaders(req.headers, proxyOrigin, upstreamOrigin);
-      const fetchInit = {
-        method,
-        headers,
-        redirect: "manual",
-        signal: controller.signal,
-      };
-      if (hasRequestBody(req)) {
-        fetchInit.body = req;
-        fetchInit.duplex = "half";
-      }
-
-      const upstreamRes = await fetch(upstreamUrl, fetchInit);
-      const resConnectionTokens = parseConnectionHeader(upstreamRes.headers.get("connection"));
-
-      for (const [rawName, rawValue] of upstreamRes.headers.entries()) {
-        const name = rawName.toLowerCase();
-        if (
-          name === "set-cookie" ||
-          name === "x-frame-options" ||
-          name === "content-encoding" ||
-          name === "content-length" ||
-          HOP_BY_HOP_HEADERS.has(name) ||
-          resConnectionTokens.has(name)
-        ) {
-          continue;
-        }
-        if (name === "location") {
-          res.setHeader("location", rewriteOriginPrefix(rawValue, upstreamOrigin, proxyOrigin));
-          continue;
-        }
-        if (name === "content-security-policy") {
-          const stripped = stripFrameAncestors(rawValue);
-          if (stripped) res.setHeader("content-security-policy", stripped);
-          continue;
-        }
-        res.setHeader(name, rawValue);
-      }
-
-      const setCookies =
-        typeof upstreamRes.headers.getSetCookie === "function" ? upstreamRes.headers.getSetCookie() : [];
-      if (setCookies.length > 0) {
-        res.setHeader("set-cookie", setCookies);
-      }
-
-      res.statusCode = upstreamRes.status;
-      if (upstreamRes.statusText) res.statusMessage = upstreamRes.statusText;
-
-      if (method === "HEAD" || upstreamRes.status === 204 || upstreamRes.status === 304 || !upstreamRes.body) {
-        if (upstreamRes.body) {
-          await upstreamRes.body.cancel().catch(() => {});
-        }
-        res.end();
-        return;
-      }
-
-      await pipeline(Readable.fromWeb(upstreamRes.body), res);
-    } catch (err) {
-      if (controller.signal.aborted || res.destroyed) return;
+    const handleProxyError = (err) => {
+      res.off("close", onClose);
+      if (aborted || res.destroyed) return;
+      const detail = err?.cause?.message || err?.message || String(err);
       if (!res.headersSent) {
-        res.writeHead(502, {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "no-store",
-        });
-        res.end(
-          JSON.stringify({
-            error: "Bad Gateway: unable to reach local dev server",
-            target: upstreamOrigin,
-            detail: err?.cause?.message || err?.message || String(err),
-          })
-        );
+        const wantsHtml = method === "GET" && String(req.headers.accept || "").includes("text/html");
+        if (wantsHtml) {
+          res.writeHead(502, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+          });
+          res.end(render502Html(upstreamOrigin, detail));
+        } else {
+          res.writeHead(502, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+          });
+          res.end(
+            JSON.stringify({
+              error: "Bad Gateway: unable to reach local dev server",
+              target: upstreamOrigin,
+              detail,
+            })
+          );
+        }
       } else {
         res.destroy();
       }
-    } finally {
-      res.off("close", onClose);
+    };
+
+    upstreamReq.on("error", handleProxyError);
+
+    upstreamReq.on("response", async (upstreamRes) => {
+      try {
+        const resConnectionTokens = parseConnectionHeader(upstreamRes.headers.connection);
+        for (const [rawName, rawValue] of Object.entries(upstreamRes.headers)) {
+          if (rawValue === undefined) continue;
+          const name = rawName.toLowerCase();
+          if (
+            name === "x-frame-options" ||
+            HOP_BY_HOP_HEADERS.has(name) ||
+            resConnectionTokens.has(name)
+          ) {
+            continue;
+          }
+          if (name === "location") {
+            const locVal = Array.isArray(rawValue) ? rawValue[0] : rawValue;
+            res.setHeader("location", rewriteOriginPrefix(locVal, upstreamOrigin, proxyOrigin));
+            continue;
+          }
+          if (name === "content-security-policy") {
+            const rawCsp = Array.isArray(rawValue) ? rawValue.join(", ") : rawValue;
+            const stripped = stripFrameAncestors(rawCsp);
+            if (stripped) res.setHeader("content-security-policy", stripped);
+            continue;
+          }
+          res.setHeader(name, rawValue);
+        }
+
+        res.statusCode = upstreamRes.statusCode || 502;
+        if (upstreamRes.statusMessage) res.statusMessage = upstreamRes.statusMessage;
+
+        if (method === "HEAD" || res.statusCode === 204 || res.statusCode === 304) {
+          upstreamRes.resume();
+          res.end();
+          return;
+        }
+
+        await pipeline(upstreamRes, res);
+      } catch (err) {
+        if (!aborted && !res.destroyed) {
+          if (!res.headersSent) handleProxyError(err);
+          else res.destroy();
+        }
+      } finally {
+        res.off("close", onClose);
+      }
+    });
+
+    if (hasRequestBody(req)) {
+      req.pipe(upstreamReq);
+    } else {
+      upstreamReq.end();
     }
   });
-
-  const parsedUpstream = new URL(upstreamOrigin);
-  const upstreamHost = parsedUpstream.hostname;
-  const upstreamPort = Number(parsedUpstream.port);
 
   // Transparent loopback WebSocket / HMR upgrade tunnel (Vite HMR, Next.js Fast Refresh, live reload)
   server.on("upgrade", (req, clientSocket, head) => {
@@ -319,6 +368,7 @@ export async function startLiveProxy(targetOrigin, options = {}) {
       viewerOrigin = normalizeViewerOrigin(nextOrigin);
     },
     close() {
+      agent.destroy();
       return new Promise((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections();

@@ -22,37 +22,51 @@ export class McpHostBridge {
   private hostCapabilities: Record<string, unknown> = {};
   private hostContext: HostContext = {};
 
+  private disposed = false;
+
+  private readonly handleMessage = (event: MessageEvent) => {
+    if (event.source !== window.parent || window.parent === window) return;
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+    if (msg.method === "ui/notifications/tool-result") {
+      this.onResult?.(msg.params);
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-input") {
+      this.onInput?.(msg.params);
+      return;
+    }
+    if (msg.method === "ui/notifications/host-context-changed") {
+      this.applyHostContext(msg.params as HostContext);
+      return;
+    }
+    if (msg.method === "ping" && typeof msg.id === "number") {
+      window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
+      return;
+    }
+    if (typeof msg.id === "number" && this.pending.has(msg.id)) {
+      const entry = this.pending.get(msg.id)!;
+      this.pending.delete(msg.id);
+      if (msg.error) {
+        entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      } else {
+        entry.resolve(msg.result);
+      }
+    }
+  };
+
   constructor() {
-    window.addEventListener("message", (event: MessageEvent) => {
-      if (event.source !== window.parent || window.parent === window) return;
-      const msg = event.data;
-      if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
-      if (msg.method === "ui/notifications/tool-result") {
-        this.onResult?.(msg.params);
-        return;
-      }
-      if (msg.method === "ui/notifications/tool-input") {
-        this.onInput?.(msg.params);
-        return;
-      }
-      if (msg.method === "ui/notifications/host-context-changed") {
-        this.applyHostContext(msg.params as HostContext);
-        return;
-      }
-      if (msg.method === "ping" && typeof msg.id === "number") {
-        window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
-        return;
-      }
-      if (typeof msg.id === "number" && this.pending.has(msg.id)) {
-        const entry = this.pending.get(msg.id)!;
-        this.pending.delete(msg.id);
-        if (msg.error) {
-          entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-        } else {
-          entry.resolve(msg.result);
-        }
-      }
-    });
+    window.addEventListener("message", this.handleMessage);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    window.removeEventListener("message", this.handleMessage);
+    for (const entry of this.pending.values()) {
+      entry.reject(new Error("MCP bridge disposed"));
+    }
+    this.pending.clear();
   }
 
   onResult?: (result: any) => void;
@@ -140,8 +154,8 @@ export class McpHostBridge {
     }
   }
 
-  async callTool(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
-    const result: any = await this.request("tools/call", { name, arguments: args }, 60000);
+  async callTool(name: string, args: Record<string, unknown> = {}, timeoutMs = 90000): Promise<unknown> {
+    const result: any = await this.request("tools/call", { name, arguments: args }, timeoutMs);
     if (result?.isError) throw new Error(result.content?.[0]?.text || "Tool failed");
     return result;
   }
